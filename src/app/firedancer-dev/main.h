@@ -31,6 +31,7 @@ extern fd_topo_obj_callbacks_t fd_obj_cb_banks;
 extern fd_topo_obj_callbacks_t fd_obj_cb_progcache;
 extern fd_topo_obj_callbacks_t fd_obj_cb_rnonce_ss;
 extern fd_topo_obj_callbacks_t fd_obj_cb_footer_cache;
+extern fd_topo_obj_callbacks_t fd_obj_cb_arbfilter;
 
 fd_topo_obj_callbacks_t * CALLBACKS[] = {
   &fd_obj_cb_mcache,
@@ -57,6 +58,7 @@ fd_topo_obj_callbacks_t * CALLBACKS[] = {
   &fd_obj_cb_progcache,
   &fd_obj_cb_rnonce_ss,
   &fd_obj_cb_footer_cache,
+  &fd_obj_cb_arbfilter,
   NULL,
 };
 
@@ -241,6 +243,7 @@ extern action_t fd_action_add_authorized_voter;
 extern action_t fd_action_remove_all_authorized_voters;
 extern action_t fd_action_snapshot_create;
 extern action_t fd_action_wait;
+extern action_t fd_action_arb;
 
 action_t * ACTIONS[] = {
   &fd_action_run,
@@ -283,6 +286,7 @@ action_t * ACTIONS[] = {
   &fd_action_add_authorized_voter,
   &fd_action_remove_all_authorized_voters,
   &fd_action_snapshot_create,
+  &fd_action_arb,
   &fd_action_wait,
   NULL,
 };
