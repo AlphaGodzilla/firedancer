@@ -97,6 +97,11 @@ $(call add-objs,fd_system_ids,fd_flamenco)
 $(call make-unit-test,test_system_ids,test_system_ids,fd_flamenco fd_util fd_ballet)
 $(call run-unit-test,test_system_ids)
 
+$(call add-hdrs,fd_public_programs.h)
+$(call add-objs,fd_public_programs,fd_flamenco)
+$(call make-unit-test,test_public_programs,test_public_programs,fd_flamenco fd_util fd_ballet)
+$(call run-unit-test,test_public_programs)
+
 ifdef FD_HAS_HOSTED
 # TODO: Flakes
 # $(call run-unit-test,test_txncache)

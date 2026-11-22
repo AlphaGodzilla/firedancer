@@ -153,6 +153,63 @@ FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS==FD_TXN_ACCT_ADDR_MAX, num_accounts_per_t
 
 /* END Agave limits */
 
+/* FD_TXN_INSTR_TRACE_MAX 是一个 fd_txn_out_t 能记录多少条「被执行过的指令」
+   （顶层指令与 CPI 内嵌指令合计）。arbfilter 需要按 program + 指令数据前缀
+   判定命中，而 CPI 内嵌指令的 program 与数据在交易字节里并不存在（由调用方
+   程序在运行期拼出），只能由执行器抓。容量封顶，超出时置 overflow 并丢弃后续
+   指令；命中判定因此只看已记录的那部分，溢出次数由 arbfilter 的
+   stat_traceovf 计数，可观测。
+
+   FD_TXN_INSTR_TRACE_DATA_MAX 是每条指令保留的数据前缀字节数。Solana 上的
+   指令判别符长度不统一（Anchor 系程序 8 字节，dark-amm 这类 1 字节），因此
+   记录的是「长度 + 实际字节」，不做定长假设。
+
+   这两个量属于跨进程 ABI：discof/arb 的过滤器与 crates/fd 都按它们解读轨迹与
+   记录，改动要与记录布局同批进行。 */
+
+#define FD_TXN_INSTR_TRACE_MAX      (64UL)
+#define FD_TXN_INSTR_TRACE_DATA_MAX (8UL)
+
+/* 轨迹只装**链上三方程序**（被 BPF loader 拥有的程序账户）的指令。三类
+   程序不进轨迹，它们的指令判别符与池子状态无关、进轨迹只会占格子：
+
+     - 原生 builtin：system、compute budget、vote、stake、loader、zk-elgamal
+       （由运行时自己的 C 处理器执行）；
+     - precompile：ed25519、secp256k1；
+     - 官方公共程序：token、token-2022、ATA、memo v1/v3
+       （见 flamenco/runtime/fd_public_programs.h）。
+
+   配置侧（`fdctl arb filter-set`）对这三类程序直接报错；要关注它们改动的
+   账户，用热账户表。
+
+   FD_TXN_INSTR_TRACE_ACCT_MAX 是每条指令保留多少个「指令账户序号 → 交易账户
+   下标」映射。arbfilter 的规则用 u64 位图挑选指令的第 i 个账户，而 u64 只能
+   表达 bit 0..63，因此 64 就是位图能寻址的上限：指令账户多于 64 个时只保留
+   前 64 个，位图也选不到更靠后的账户。
+
+   这个上限是实测过的取舍，不是估算：主网已存在指令账户条目远超 64 的私有合约
+   指令（例：V1 交易 2LYS7cfs…e9GWkw 的 Di5r7QuLLwEUxFaQASgvA6Zcs6NbZgwCLXSJ
+   SZRYDgPw 指令带 74 个账户条目，交易账户表只有 56 个 key，多数条目是重复
+   的）。超出部分的账户无法用规则位图选中、也不会报错，这类指令要关注某个更靠
+   后的账户时走热账户表。位图加宽到 u128 的代价（规则 24→32 B、轨迹项 76→140 B）
+   记在 docs/adr/0011。
+
+   一条指令的账户数上限是 FD_TXN_INSTR_ACCT_MAX（255），但它与本上限无关：
+   超出部分位图本来就表达不了。 */
+
+#define FD_TXN_INSTR_TRACE_ACCT_MAX (64UL)
+
+struct fd_txn_instr_trace {
+  uchar program_id;                                   /* 该指令的程序在交易账户表里的下标 */
+  uchar data_len;                                     /* data[] 中的有效字节数，0..8 */
+  uchar acct_cnt;                                     /* acct[] 中的有效条数，0..64 */
+  uchar _pad;
+  uchar data[ FD_TXN_INSTR_TRACE_DATA_MAX ];          /* 指令数据的前 data_len 个字节 */
+  uchar acct[ FD_TXN_INSTR_TRACE_ACCT_MAX ];          /* 指令的第 i 个账户 → 交易账户表下标 */
+};
+typedef struct fd_txn_instr_trace fd_txn_instr_trace_t;
+FD_STATIC_ASSERT( sizeof(fd_txn_instr_trace_t)==76UL, instr_trace_layout );
+
 
 /* A Solana transaction instruction, i.e. one command or step to execute in a
    transaction.

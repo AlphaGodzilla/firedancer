@@ -145,6 +145,19 @@ test_env_create( void ) {
   fd_topo_obj_t * progcache_obj  = test_topo_obj_laddr( topo, "progcache",  "execle", env->mini->progcache->join->shmem );
   fd_topo_obj_t * banks_obj      = test_topo_obj_laddr( topo, "banks",      "execle", env->mini->banks );
   fd_topo_obj_t * txncache_obj   = test_topo_obj_laddr( topo, "txncache",   "execle", env->mini->txncache_shmem );
+
+  /* arbfilter 与它的出链是 execle 的必需件：tile 在 unprivileged_init 里
+     无条件 join 过滤器对象、并解析 arb_notify 出链。测试拓扑自己造一个
+     空过滤器（没有规则=永不命中）和一条深度 4 的通知环。 */
+  void * arbfilter_mem = fd_wksp_alloc_laddr( env->mini->wksp, fd_arbfilter_align(), fd_arbfilter_footprint(), TOPO_TAG );
+  FD_TEST( arbfilter_mem );
+  FD_TEST( fd_arbfilter_new( arbfilter_mem ) );
+  fd_topo_obj_t * arbfilter_obj = test_topo_obj_laddr( topo, "arbfilter", "execle", arbfilter_mem );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, arbfilter_obj->id, "arbfilter" ) );
+
+  fd_topo_link_t * arb_notify = fd_topob_link( topo, FD_ARBNOTIFY_LINK_LE, "execle", 4UL, sizeof(fd_arbnotify_t), 1UL );
+  test_topo_link_init( env, topo, arb_notify );
+  fd_topob_tile_out( topo, "execle", 0UL, FD_ARBNOTIFY_LINK_LE, 0UL );
   FD_TEST( fd_pod_insertf_ulong( topo->props, banks_obj->id, "banks" ) );
 
   void * busy_fseq_mem = fd_wksp_alloc_laddr( env->mini->wksp, fd_fseq_align(), fd_fseq_footprint(), TOPO_TAG );
@@ -920,17 +933,23 @@ FD_UNIT_TEST( execle_rebate_batch_counts_bundle_microblocks ) {
   fd_bank_t * bank = fd_svm_mini_bank( env->mini, env->bank_idx );
   fd_pubkey_t writable_acct = { .ul = { 0xaaaaUL } };
 
-  fd_txn_p_t bundle[5];
-  for( ulong i=0UL; i<5UL; i++ ) {
-    fd_pubkey_t missing_fee_payer = { .ul = { 0x2000UL+i } };
-    test_build_empty_txn( bundle+i, bank, missing_fee_payer, writable_acct, 30UL+i, 0 );
-  }
-  test_execle_run( env, bundle, 5UL, 0U, 0UL, 1 );
-
+  /* 一个 bundle 记它自己的交易条数（这里是 5 条），不是记 1 条。批阈值
+     是 REBATE_BATCH_MAX_MICROBLOCKS(16)，所以三个 bundle 累计 15 不够、
+     第四个累计 20 才触发发布——若 bundle 只记 1 条，四个也就 4 条，
+     永远到不了阈值。 */
   fd_stem_context_t stem[1];
   int opt_poll_in = 1;
   int charge_busy = 0;
-  after_credit( env->execle, test_stem( env->execle, stem ), &opt_poll_in, &charge_busy );
+  for( ulong b=0UL; b<4UL; b++ ) {
+    fd_txn_p_t bundle[5];
+    for( ulong i=0UL; i<5UL; i++ ) {
+      fd_pubkey_t missing_fee_payer = { .ul = { 0x2000UL+5UL*b+i } };
+      test_build_empty_txn( bundle+i, bank, missing_fee_payer, writable_acct, 30UL+i, 0 );
+    }
+    test_execle_run( env, bundle, 5UL, 0U, 0UL, 1 );
+    after_credit( env->execle, test_stem( env->execle, stem ), &opt_poll_in, &charge_busy );
+    if( b<3UL ) FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==ULONG_MAX );
+  }
   FD_TEST( fd_frag_meta_seq_query( test_out_pack_meta( 0UL ) )==0UL );
   FD_TEST( !opt_poll_in );
   FD_TEST( charge_busy );

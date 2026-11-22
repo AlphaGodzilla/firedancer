@@ -239,6 +239,9 @@ struct fd_txn_in {
 };
 typedef struct fd_txn_in fd_txn_in_t;
 
+/* fd_txn_out 携带本次交易执行过的指令摘要（见 ballet/txn/fd_txn.h 的
+   fd_txn_instr_trace_t），由 fd_txn_instr_trace 在 fd_execute_instr 里写入，
+   arbfilter 只用它做 program + 指令前缀判定。 */
 struct fd_txn_out {
   struct {
     int  is_committable;
@@ -339,10 +342,80 @@ struct fd_txn_out {
        accounts database, so the accdb returns data=NULL for it. */
     uchar sysvar_instructions_data[ FD_SYSVAR_INSTRUCTIONS_FOOTPRINT ] __attribute__((aligned(FD_ACCOUNT_REC_ALIGN)));
   } accounts;
+  /* 本次交易执行过的指令摘要（顶层 + CPI），由 fd_txn_instr_trace 在
+     fd_execute_instr 里写入。arbfilter 只用它做 program + 指令前缀判定，
+     不参与执行本身；交易开始前由 fd_runtime_new_txn_out 复位。 */
+  struct {
+    uchar cnt;                                          /* entry[] 中的有效条数 */
+    uchar overflow;                                     /* 1 表示超出容量、后续指令被丢弃 */
+    fd_txn_instr_trace_t entry[ FD_TXN_INSTR_TRACE_MAX ];
+  } instr_trace;
 };
 typedef struct fd_txn_out fd_txn_out_t;
 
-FD_PROTOTYPES_BEGIN
+/* fd_txn_instr_trace 记录一条正在执行的指令（顶层或 CPI）。调用点在
+   fd_execute_instr 里、原生程序解析之后，且只对「被 BPF loader 拥有的程序、
+   非 precompile、且不是官方公共程序（token/token-2022/ATA/memo）」的指令
+   调用——那几类的判别符没有套利语义（见 ballet/txn/fd_txn.h 与
+   flamenco/runtime/fd_public_programs.h）。
+
+   记录内容是：
+
+     - program 在交易账户表里的下标；
+     - 指令数据的前 FD_TXN_INSTR_TRACE_DATA_MAX 个字节（与前缀匹配用）；
+     - 这条指令的每个账户在交易账户表里的下标，按指令内的顺序排列
+       （arbfilter 的位图按「指令的第 i 个账户」选账户，因此必须留下映射）。
+
+   同一条指令被执行两次（program、数据前缀、账户列表都相同）只留一份：判定是
+   纯匹配，重复条目不带来信息，去重让真实交易（多跳路由会反复调同一个程序）远
+   不会触到容量上限。超出容量时置 overflow，调用方不能再依赖「记录完整」。
+
+   这是执行热路径上的写：每条指令一次线性比较（最多 FD_TXN_INSTR_TRACE_MAX 条）
+   加一次不超过 76 字节的写入，全部落在 txn_out 的现有缓存行里；不做系统调用、
+   不分配内存。 */
+
+FD_FN_UNUSED static inline void
+fd_txn_instr_trace( fd_txn_out_t *          txn_out,
+                    fd_instr_info_t const * instr ) {
+  uchar len      = (uchar)fd_ushort_min( instr->data_sz,  (ushort)FD_TXN_INSTR_TRACE_DATA_MAX );
+  uchar acct_cnt = (uchar)fd_ushort_min( instr->acct_cnt, (ushort)FD_TXN_INSTR_TRACE_ACCT_MAX );
+
+  ulong cnt = (ulong)txn_out->instr_trace.cnt;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_txn_instr_trace_t const * ent = &txn_out->instr_trace.entry[ i ];
+    /* 已有条目与这条指令大多在第一个字段（program_id）上就分叉，所以「不相等、
+       跳到下一条」是循环里的常见路径。 */
+    if( FD_LIKELY( ent->program_id!=instr->program_id ||
+                   ent->data_len!=len             ||
+                   ent->acct_cnt!=acct_cnt        ||
+                   fd_memeq( ent->data, instr->data, (ulong)len )!=1 ) ) continue;
+
+    /* 账户映射逐项比较：记录的 ent->acct 是 1 字节下标，instr 那边是 ushort，
+       步长不同，不能按字节比。 */
+    int same = 1;
+    for( ulong j=0UL; j<(ulong)acct_cnt; j++ ) {
+      if( FD_LIKELY( ent->acct[ j ]!=(uchar)instr->accounts[ j ].index_in_transaction ) ) { same = 0; break; }
+    }
+    /* 真正逐字节重复的调用少见（大量重复的是循环调用同一条指令的老套路），
+       因此「命中一条既有条目」不标成常见路径。 */
+    if( FD_UNLIKELY( same ) ) return;
+  }
+
+  if( FD_UNLIKELY( cnt>=(ulong)FD_TXN_INSTR_TRACE_MAX ) ) {
+    txn_out->instr_trace.overflow = 1U;
+    return;
+  }
+
+  fd_txn_instr_trace_t * ent = &txn_out->instr_trace.entry[ cnt ];
+  ent->program_id = instr->program_id;
+  ent->data_len   = len;
+  ent->acct_cnt   = acct_cnt;
+  fd_memset( ent->data, 0, FD_TXN_INSTR_TRACE_DATA_MAX ); /* 尾部补 0，记录内容确定 */
+  fd_memcpy( ent->data, instr->data, (ulong)len );
+  for( ulong j=0UL; j<(ulong)acct_cnt; j++ )
+    ent->acct[ j ] = (uchar)instr->accounts[ j ].index_in_transaction;
+  txn_out->instr_trace.cnt = (uchar)( cnt+1UL );
+}
 
 /* fd_runtime_block_execute_prepare kicks off the execution of a block.
    After this function is called, transactions can be executed and

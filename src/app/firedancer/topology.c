@@ -588,7 +588,8 @@ fd_topo_initialize( config_t * config ) {
   FOR(execrp_tile_cnt) fd_topob_link( topo, "execrp_replay", "execrp_replay", 16384UL,                                  sizeof(fd_execrp_task_done_msg_t), 1UL );
 
   /* arb_notify / arb_notify_rp 是命中通知环：execle 与 execrp tile 在交易
-     命中 arbfilter 时把命中的 key 与所属 accdb fork 发布出来，验证器内部
+     命中 arbfilter 时把命中的 (程序, 指令前缀) 与这笔交易会被提交的全部账户、
+     所属 accdb fork 一起发布出来，验证器内部
      没有消费者，外部程序（`arb watch`）裸消费。link 必须声明
      permit_no_consumers：没有声明可靠消费者的 link，stem 不会为它建立流控
      表，fd_stem_publish 因此永不阻塞，发布不进关键路径。

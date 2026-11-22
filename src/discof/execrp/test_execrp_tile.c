@@ -121,6 +121,19 @@ test_env_create( void ) {
   fd_topo_obj_t * txncache_obj   = test_topo_obj_laddr( topo, "txncache",   "execrp", env->mini->txncache_shmem );
   FD_TEST( fd_pod_insertf_ulong( topo->props, banks_obj->id, "banks" ) );
 
+  /* arbfilter 与它的出链是 execrp 的必需件：tile 在 unprivileged_init 里
+     无条件 join 过滤器对象、并解析 arb_notify_rp 出链。测试拓扑自己造一个
+     空过滤器（没有规则=永不命中）和一条深度 4 的通知环。 */
+  void * arbfilter_mem = fd_wksp_alloc_laddr( env->mini->wksp, fd_arbfilter_align(), fd_arbfilter_footprint(), TOPO_TAG );
+  FD_TEST( arbfilter_mem );
+  FD_TEST( fd_arbfilter_new( arbfilter_mem ) );
+  fd_topo_obj_t * arbfilter_obj = test_topo_obj_laddr( topo, "arbfilter", "execrp", arbfilter_mem );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, arbfilter_obj->id, "arbfilter" ) );
+
+  fd_topo_link_t * arb_notify_rp = fd_topob_link( topo, FD_ARBNOTIFY_LINK_RP, "execrp", 4UL, sizeof(fd_arbnotify_t), 1UL );
+  test_topo_link_init( env, topo, arb_notify_rp );
+  fd_topob_tile_out( topo, "execrp", 0UL, FD_ARBNOTIFY_LINK_RP, 0UL );
+
   topo_tile->execrp.accdb_obj_id     = accdb_obj->id;
   topo_tile->execrp.progcache_obj_id = progcache_obj->id;
   topo_tile->execrp.txncache_obj_id  = txncache_obj->id;

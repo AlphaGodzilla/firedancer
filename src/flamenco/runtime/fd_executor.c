@@ -1,4 +1,5 @@
 #include "fd_executor.h"
+#include "fd_public_programs.h"
 #include "fd_runtime.h"
 #include "fd_runtime_helpers.h"
 #include "fd_compute_budget_details.h"
@@ -66,6 +67,12 @@ uchar
 fd_executor_pubkey_is_bpf_loader( fd_pubkey_t const * pubkey ) {
   fd_native_prog_info_t const null_function = {0};
   return fd_native_program_fn_lookup_tbl_query( pubkey, &null_function )->is_bpf_loader;
+}
+
+uchar
+fd_executor_pubkey_is_native_builtin( fd_pubkey_t const * pubkey ) {
+  fd_native_prog_info_t const null_function = {0};
+  return fd_native_program_fn_lookup_tbl_query( pubkey, &null_function )!=&null_function;
 }
 
 uchar
@@ -1221,9 +1228,10 @@ fd_execute_instr( fd_runtime_t *      runtime,
 
   /* Look up the native program. We check for precompiles within the lookup function as well.
      https://github.com/anza-xyz/agave/blob/v2.1.6/svm/src/message_processor.rs#L88 */
+  fd_acc_t const * prog_meta = txn_out->accounts.account[ instr->program_id ];
   fd_exec_instr_fn_t native_prog_fn;
   uchar              is_precompile;
-  int                err = fd_executor_lookup_native_program( txn_out->accounts.account[ instr->program_id ],
+  int                err = fd_executor_lookup_native_program( prog_meta,
                                                               bank,
                                                               &native_prog_fn,
                                                               &is_precompile );
@@ -1233,6 +1241,35 @@ fd_execute_instr( fd_runtime_t *      runtime,
     FD_TXN_ERR_FOR_LOG_INSTR( txn_out, err, txn_out->err.exec_err_idx );
     return fd_execute_instr_end( ctx, instr, err );
   }
+
+  /* 指令摘要：只记**链上程序**（BPF，即被 BPF loader 拥有的程序账户）的
+     指令，程序与数据前缀记进 txn_out，交易结束后由 arbfilter 按
+     program + instruction_prefix 判定。
+
+     三类程序不进轨迹，它们都不是套利对象：
+
+       1. 原生 builtin（system、compute budget、vote、stake、loader、
+          zk-elgamal）——由运行时自己的 C 处理器执行，判据是程序账户的
+          owner 为 native loader；
+       2. precompile（ed25519、secp256k1）——上面的查询直接给出；
+       3. 官方公共程序（token、token-2022、ATA、memo v1/v3）——见
+          fd_public_programs.h。
+
+     记下来只会占轨迹格子、拖慢去重与判定。配置侧（fdctl arb filter-set）
+     对这三类程序直接报错，不会配出一个永不命中的规则；要关注它们改动的
+     账户用热账户表。加第四类时，这里与 arb.c 要同批改。
+
+     只记录真正要执行的指令（栈 push 已成功、程序解析已成功），不记录因栈
+     深、程序不存在或不可执行而失败的指令。 */
+  /* 分支方向没有明确偏斜：单跳交易里这条 if 十有八九不成立（2 条 compute
+     budget + ATA + token 转账都在这之前退出），多跳路由里却能到一半（实测
+     一笔 4 跳交易 16 次指令执行：native 2、公共程序 6、三方 8）。用
+     FD_UNLIKELY 的理由不是预测方向，而是把这段「去重 + 写 76 B」的循环放到
+     冷边，让指令分派的主干保持紧凑。 */
+  if( FD_UNLIKELY( !is_precompile &&
+                   !fd_memeq( prog_meta->owner, fd_solana_native_loader_id.key, 32UL ) &&
+                   !fd_pubkey_is_public_program( (fd_pubkey_t const *)prog_meta->pubkey ) ) )
+    fd_txn_instr_trace( txn_out, instr );
 
   if( FD_LIKELY( native_prog_fn!=NULL ) ) {
     /* If this branch is taken, we've found an entrypoint to execute.

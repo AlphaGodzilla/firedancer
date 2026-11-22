@@ -246,79 +246,72 @@ publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
     FD_LOG_WARNING(( "block marked dead (slot=%lu) because of invalid transaction (signature=%s) (txn_err=%d)", ctx->slot, signature_b58, ctx->txn_out.err.txn_err ));
   }
 
-  /* 用 arbfilter 判定这笔已执行完的交易。判定本身只读过滤器表；只有命中
-     且存在会被提交进 bank 的账户时，才把这些 key 与所属 accdb fork 发布到
-     arb_notify 环，可提交命中超过一条记录的容量时按片发布。未命中路径因此
-     只有一次原子加。发布环没有消费者，stem 不为其建立流控，发布不会阻塞
-     本 tile。 */
-  fd_arbfilter_hit_t arb_hits[ FD_ARBNOTIFY_KEY_MAX ];
-  ulong              arb_emitted   = 0UL;
-  ulong              arb_hit_cnt   = 0UL;
-  ulong              arb_more      = 0UL;
-  uchar              arb_prog_tags[ FD_ARBNOTIFY_PROG_TAG_MAX ];
-  ulong              arb_prog_tag_cnt = 0UL;
-  ulong              matched       = fd_arbfilter_collect(
-      ctx->arbfilter, TXN( ctx->txn_in.txn ), ctx->txn_in.txn->payload,
+  /* 用 arbfilter 判定这笔已执行完的交易。判定本身只读配置表：先按指令轨迹
+     匹配 program + instruction_prefix（顶层指令与 CPI 内嵌指令都在轨迹里），
+     没有命中再退回热账户表。命中的账户列表由 arbfilter 决定：程序规则命中时是
+     该规则位图选中的账户（指令内的账户序号经轨迹映射到交易账户表），热账户表
+     命中时是这笔交易会被提交的全部账户；两种情况都随 (程序, 前缀) 规则一起发布
+     到 arb_notify 环——一条记录装得下全部账户（不超过 MAX_TX_ACCOUNT_LOCKS），
+     不再分片。未命中路径因此只有一次原子加。发布环没有消费者，stem 不为其建立
+     流控，发布不会阻塞本 tile。 */
+  fd_arbfilter_rule_t arb_rules   [ FD_ARBNOTIFY_RULE_MAX ];
+  uchar               arb_keys    [ FD_ARBNOTIFY_KEY_MAX ][ 32UL ];
+  uchar               arb_key_rule[ FD_ARBNOTIFY_KEY_MAX ]; /* keys[i] 属于哪条规则 */
+  ulong               arb_rule_cnt = 0UL;
+  ulong               arb_key_cnt  = 0UL;
+  int                 arb_keys_trunc = 0;
+  ulong               matched      = fd_arbfilter_collect(
+      ctx->arbfilter,
       (uchar const *)ctx->txn_out.accounts.keys, ctx->txn_out.accounts.cnt,
       ctx->txn_out.accounts.is_writable,
       ctx->txn_out.accounts.touched,
       ctx->txn_out.accounts.account_acquired,
       !ctx->txn_out.err.txn_err,
-      &arb_emitted, arb_hits, &arb_hit_cnt, &arb_more,
-      arb_prog_tags, &arb_prog_tag_cnt, FD_ARBNOTIFY_PROG_TAG_MAX,
-      FD_ARBNOTIFY_KEY_MAX );
+      ctx->txn_out.instr_trace.entry,
+      (ulong)ctx->txn_out.instr_trace.cnt,
+      ctx->txn_out.instr_trace.overflow,
+      arb_rules, &arb_rule_cnt, FD_ARBNOTIFY_RULE_MAX,
+      arb_keys,  arb_key_rule, &arb_key_cnt, FD_ARBNOTIFY_KEY_MAX,
+      &arb_keys_trunc );
 
-  if( FD_LIKELY( matched ) ) {
-    FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_emit, 1UL );
-    if( FD_UNLIKELY( !arb_hit_cnt ) ) {
-      /* 命中账户一个也不会提交（例如只命中了程序账户）：禁止发布空记录。 */
+  if( FD_UNLIKELY( ctx->txn_out.instr_trace.overflow ) )
+    FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_traceovf, 1UL );
+
+  if( FD_UNLIKELY( matched & ( FD_ARBFILTER_BIT_PROG_PREFIX | FD_ARBFILTER_BIT_HOT_ACCOUNT ) ) ) {
+    if( FD_UNLIKELY( matched & FD_ARBFILTER_BIT_PROG_PREFIX ) ) FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_prog, 1UL );
+    else                                                        FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_acct, 1UL );
+    if( FD_UNLIKELY( matched & FD_ARBFILTER_BIT_PFX_MISS ) )    FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_pfxmiss, 1UL );
+
+    if( FD_UNLIKELY( arb_keys_trunc ) )
+      FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_trunc, 1UL );
+
+    if( FD_UNLIKELY( !arb_key_cnt ) ) {
+      /* 命中但没有任何账户会被提交（例如失败的交易）：禁止发布空记录。 */
       FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_noacct, 1UL );
     } else {
-      fd_txn_t const * arb_txn  = TXN( ctx->txn_in.txn );
-      uchar const *    arb_sig  = arb_txn->signature_cnt ? ctx->txn_in.txn->payload + arb_txn->signature_off : NULL;
-      uchar            arb_part = 0U;
+      fd_txn_t const * arb_txn = TXN( ctx->txn_in.txn );
+      uchar const *    arb_sig = arb_txn->signature_cnt ? ctx->txn_in.txn->payload + arb_txn->signature_off : NULL;
       FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_published, 1UL );
 
       /* generation 与 fork id 一起构成这笔交易执行时的 fork 坐标：fork 池
          槽位被复用时 generation 递增，消费者据此判断记录是否已经陈旧。 */
-      for(;;) {
-        fd_arbnotify_fill(
-            fd_chunk_to_laddr( ctx->arb_notify->mem, ctx->arb_notify->chunk ),
-            ctx->bank->f.slot, ctx->bank->bank_seq,
-            ctx->txn_in.index_in_slot,
-            ctx->bank->accdb_fork_id.val,
-            fd_accdb_fork_gen( ctx->accdb, ctx->bank->accdb_fork_id ),
-            (ushort)matched,
-            arb_sig,
-            arb_hits, arb_hit_cnt,
-            arb_prog_tags, arb_prog_tag_cnt,
-            arb_part, (uchar)arb_more );
+      fd_arbnotify_fill(
+          fd_chunk_to_laddr( ctx->arb_notify->mem, ctx->arb_notify->chunk ),
+          ctx->bank->f.slot, ctx->bank->bank_seq,
+          ctx->txn_in.index_in_slot,
+          ctx->bank->accdb_fork_id.val,
+          fd_accdb_fork_gen( ctx->accdb, ctx->bank->accdb_fork_id ),
+          (ushort)matched,
+          arb_sig,
+          (uchar const *)arb_keys, arb_key_rule, arb_key_cnt,
+          arb_rules, arb_rule_cnt,
+          arb_keys_trunc );
 
-        fd_stem_publish( stem, ctx->arb_notify->idx, ctx->arb_notify_seq++,
-                         ctx->arb_notify->chunk, sizeof(fd_arbnotify_t),
-                         0UL, 0UL, (ulong)fd_frag_meta_ts_comp( fd_tickcount() ) );
-        ctx->arb_notify->chunk = fd_dcache_compact_next( ctx->arb_notify->chunk, sizeof(fd_arbnotify_t),
-                                                         ctx->arb_notify->chunk0, ctx->arb_notify->wmark );
-        FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_records, 1UL );
-
-        /* 一片发布完才继续下一片：arb_more 由下一次收集重新给出，上一片的
-           索引已记进 arb_emitted，因此分片之间不重复。 */
-        if( !arb_more ) break;
-        arb_part++;
-        arb_hit_cnt = 0UL;
-        arb_more    = 0UL;
-        arb_prog_tag_cnt = 0UL;
-        fd_arbfilter_collect(
-            ctx->arbfilter, arb_txn, ctx->txn_in.txn->payload,
-            (uchar const *)ctx->txn_out.accounts.keys, ctx->txn_out.accounts.cnt,
-            ctx->txn_out.accounts.is_writable,
-            ctx->txn_out.accounts.touched,
-            ctx->txn_out.accounts.account_acquired,
-            !ctx->txn_out.err.txn_err,
-            &arb_emitted, arb_hits, &arb_hit_cnt, &arb_more,
-            arb_prog_tags, &arb_prog_tag_cnt, FD_ARBNOTIFY_PROG_TAG_MAX,
-            FD_ARBNOTIFY_KEY_MAX );
-      }
+      fd_stem_publish( stem, ctx->arb_notify->idx, ctx->arb_notify_seq++,
+                       ctx->arb_notify->chunk, sizeof(fd_arbnotify_t),
+                       0UL, 0UL, (ulong)fd_frag_meta_ts_comp( fd_tickcount() ) );
+      ctx->arb_notify->chunk = fd_dcache_compact_next( ctx->arb_notify->chunk, sizeof(fd_arbnotify_t),
+                                                       ctx->arb_notify->chunk0, ctx->arb_notify->wmark );
     }
   } else {
     FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_skip, 1UL );

@@ -35,6 +35,17 @@ typedef int (* fd_exec_instr_fn_t)( fd_exec_instr_ctx_t * ctx );
 uchar
 fd_executor_pubkey_is_bpf_loader( fd_pubkey_t const * pubkey );
 
+/* fd_executor_pubkey_is_native_builtin returns 1 if pubkey is one of the
+   native builtin program ids this runtime dispatches itself (vote,
+   system, compute budget, zk elgamal, the BPF loaders), 0 otherwise.
+
+   Used by config-time validation: arbfilter's instruction trace records
+   only on-chain (BPF) programs, so a program rule installed on a native
+   builtin would never match.  Precompiles are not in this table, test
+   them with fd_executor_lookup_native_precompile_program. */
+uchar
+fd_executor_pubkey_is_native_builtin( fd_pubkey_t const * pubkey );
+
 int
 fd_executor_sanitize_txn_v1_config( fd_txn_in_t const * txn_in,
                                     fd_txn_out_t *      txn_out );
