@@ -19,6 +19,10 @@ FD_STATIC_ASSERT( FD_ARBFILTER_ACCT_ENTRY_MAX*2UL<=FD_ARBFILTER_ACCT_SLOT_MAX, a
    一定能装下；前缀坐标用 ushort 存，容量必须落在 ushort 之内。 */
 FD_STATIC_ASSERT( FD_ARBFILTER_PFX_MAX==FD_ARBFILTER_PFX_PER_PROG_MAX*FD_ARBFILTER_PROG_ENTRY_MAX, pfx_area_sz );
 FD_STATIC_ASSERT( FD_ARBFILTER_PFX_MAX<=65535UL,                                                  pfx_off_ushort );
+/* 单程序上限存在 fd_arbfilter_prog_t.pfx_cnt（uchar）里，超过 255 条就装不下：
+   这一条把「配置侧上限」和「表项字段宽度」钉在一起，改大前者而忘记加宽字段时
+   构建失败，而不是静默截断成低 8 位。 */
+FD_STATIC_ASSERT( FD_ARBFILTER_PFX_PER_PROG_MAX<=255UL, pfx_per_prog_fits_uchar );
 
 /* 表项与对象的字节布局是跨进程 ABI：fd crate（Rust）逐位镜像同一份布局，
    任何一处改动都必须同步两边并把 FD_ARBFILTER_MAGIC 的版本号加一。 */
@@ -29,10 +33,10 @@ FD_STATIC_ASSERT( offsetof(fd_arbfilter_prog_t,pfx_off)==32UL, prog_pfx_off );
 FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,prog    )==    32UL, shmem_prog      );
 FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,pfx_cnt )==  4640UL, shmem_pfx_cnt   );
 FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,pfx     )==  4648UL, shmem_pfx       );
-FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,acct_mask)== 16936UL, shmem_acct_mask );
-FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,acct    )== 16952UL, shmem_acct      );
-FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,stat_prog)== 84536UL, shmem_stat_prog );
-FD_STATIC_ASSERT( sizeof(fd_arbfilter_shmem_t)==84616UL,             shmem_layout    );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,acct_mask)== 53800UL, shmem_acct_mask );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,acct    )== 53816UL, shmem_acct      );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,stat_prog)==121400UL, shmem_stat_prog );
+FD_STATIC_ASSERT( sizeof(fd_arbfilter_shmem_t)==121480UL,             shmem_layout    );
 
 /* arbfilter_acct_insert 把 key 放进热账户表，重复的 key 只存一份。返回 1 表示
    占用了新槽，0 表示 key 已经在表里。槽数不小于待插入 key 上限时循环一定能

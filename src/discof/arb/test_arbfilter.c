@@ -129,8 +129,8 @@ test_new_join( void * mem ) {
   FD_TEST( sizeof(fd_arbfilter_ent_t )==33UL );
   FD_TEST( sizeof(fd_arbfilter_prog_t)==36UL );
   FD_TEST( sizeof(fd_arbfilter_rule_t)==41UL );
-  FD_TEST( sizeof(fd_arbfilter_prog_ent_t)==176UL );
-  FD_TEST( sizeof(fd_arbfilter_shmem_t)==84616UL );
+  FD_TEST( sizeof(fd_arbfilter_prog_ent_t)==584UL );
+  FD_TEST( sizeof(fd_arbfilter_shmem_t)==121480UL );
 }
 
 static void
@@ -238,6 +238,77 @@ test_prog_set( void * mem ) {
   uchar absent[ 32UL ];
   test_key( absent, FD_ARBFILTER_PROG_ENTRY_MAX+17UL, 11U );
   FD_TEST( fd_arbfilter_prog_idx( f, absent )==ULONG_MAX );
+  (void)ver;
+}
+
+/* test_prog_set_pfx_pool 钉住「单程序多条规则」这一维的容量：一个程序挂满
+   FD_ARBFILTER_PFX_PER_PROG_MAX 条，判定必须能扫到最末一条；再把规则区铺满
+   （条目上限 × 单程序上限 = 前缀区容量），前缀坐标仍在 ushort 内、安装顺序与
+   计数一致。Rust 侧 PFX_PER_PROG_MAX / PFX_MAX 与对象尺寸镜像同一组数字。 */
+
+static void
+test_prog_set_pfx_pool( void * mem ) {
+  fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
+  FD_TEST( f );
+
+  /* 一个程序挂满上限：前缀取 0x00..0x1f 逐条递增，便于核对落位与顺序。 */
+  uchar prog[ 32UL ];
+  test_key( prog, 301UL, 5U );
+  fd_arbfilter_prog_ent_t one[ 1UL ];
+  memset( one, 0, sizeof(one) );
+  memcpy( one[ 0 ].key, prog, 32UL );
+  one[ 0 ].pfx_cnt = (uchar)FD_ARBFILTER_PFX_PER_PROG_MAX;
+  for( ulong j=0UL; j<FD_ARBFILTER_PFX_PER_PROG_MAX; j++ ) {
+    one[ 0 ].pfx_len   [ j ]    = 1U;
+    one[ 0 ].pfx_data  [ j ][0] = (uchar)j;
+    one[ 0 ].pfx_bitmap[ j ]    = 1UL<<0;
+  }
+  ulong ver = f->version;
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, one )==0 );
+  ver = test_check_version( f, ver );
+  FD_TEST( f->prog_cnt==1UL );
+  FD_TEST( f->pfx_cnt==FD_ARBFILTER_PFX_PER_PROG_MAX );
+
+  ulong slot = fd_arbfilter_prog_idx( f, prog );
+  FD_TEST( slot!=ULONG_MAX );
+  FD_TEST( (ulong)f->prog[ slot ].pfx_cnt==FD_ARBFILTER_PFX_PER_PROG_MAX );
+  ulong off = (ulong)f->prog[ slot ].pfx_off;
+  FD_TEST( off+FD_ARBFILTER_PFX_PER_PROG_MAX<=FD_ARBFILTER_PFX_MAX );
+  for( ulong j=0UL; j<FD_ARBFILTER_PFX_PER_PROG_MAX; j++ ) {
+    FD_TEST( f->pfx[ off+j ].len==1U );
+    FD_TEST( f->pfx[ off+j ].pfx[ 0 ]==(uchar)j );
+    FD_TEST( f->pfx[ off+j ].bitmap==1UL<<0 );
+  }
+
+  /* 扫描走到最末一条：0x1f 只出现在末尾，前面 31 条都得退掉。 */
+  fd_arbfilter_pfx_t const * hit = NULL;
+  uchar dlast[ 1UL ] = { (uchar)( FD_ARBFILTER_PFX_PER_PROG_MAX-1UL ) };
+  FD_TEST( arbfilter_pfx_match( f, &f->prog[ slot ], dlast, 1UL, &hit ) );
+  FD_TEST( hit==&f->pfx[ off+FD_ARBFILTER_PFX_PER_PROG_MAX-1UL ] );
+
+  /* 铺满规则区：条目上限 × 单程序上限恰好等于前缀区容量，一条不剩。 */
+  fd_arbfilter_prog_ent_t full[ FD_ARBFILTER_PROG_ENTRY_MAX ];
+  memset( full, 0, sizeof(full) );
+  for( ulong i=0UL; i<FD_ARBFILTER_PROG_ENTRY_MAX; i++ ) {
+    test_key( full[ i ].key, 400UL+i, 5U );
+    full[ i ].pfx_cnt = (uchar)FD_ARBFILTER_PFX_PER_PROG_MAX;
+    for( ulong j=0UL; j<FD_ARBFILTER_PFX_PER_PROG_MAX; j++ ) {
+      full[ i ].pfx_len   [ j ]    = 1U;
+      full[ i ].pfx_data  [ j ][0] = (uchar)j;
+      full[ i ].pfx_bitmap[ j ]    = 0UL;
+    }
+  }
+  FD_TEST( fd_arbfilter_prog_set( f, FD_ARBFILTER_PROG_ENTRY_MAX, full )==0 );
+  ver = test_check_version( f, ver );
+  FD_TEST( f->prog_cnt==FD_ARBFILTER_PROG_ENTRY_MAX );
+  FD_TEST( f->pfx_cnt==FD_ARBFILTER_PFX_MAX );
+
+  /* 最后装入的那个程序占住规则区末尾：坐标没有回绕，也没有越出容量。 */
+  ulong last = fd_arbfilter_prog_idx( f, full[ FD_ARBFILTER_PROG_ENTRY_MAX-1UL ].key );
+  FD_TEST( last!=ULONG_MAX );
+  ulong last_off = (ulong)f->prog[ last ].pfx_off;
+  FD_TEST( last_off+FD_ARBFILTER_PFX_PER_PROG_MAX==FD_ARBFILTER_PFX_MAX );
+  FD_TEST( f->pfx[ FD_ARBFILTER_PFX_MAX-1UL ].pfx[ 0 ]==(uchar)( FD_ARBFILTER_PFX_PER_PROG_MAX-1UL ) );
   (void)ver;
 }
 
@@ -1187,6 +1258,65 @@ bench_collect( void * mem ) {
   }
 }
 
+/* bench_pfx 量「命中程序的规则扫描」这一项的代价：同一个程序挂 n 条规则，
+   指令数据只在最后一条命中（最坏情况必须扫完整个窗口），n 取 1 / 8 / 32；
+   另配一条全不命中的形状（扫满窗口后返回 0）。每形状多轮取最小值，同时报
+   每次查询与每条规则的纳秒。
+
+   把 FD_ARBFILTER_PFX_PER_PROG_MAX 从 8 抬到 32 之后，这是唯一变贵的热路径：
+   扫描窗口 8 条 = 192 字节、32 条 = 768 字节，两者都落在 L1 内，因此代价应
+   接近线性而不是跳变。改这个上限时必须重跑本基准。 */
+
+static void
+bench_pfx( void * mem ) {
+  enum { LOOKUPS = 2000000UL, ROUNDS = 7UL };
+
+  fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
+  FD_TEST( f );
+
+  ulong        counts[ 3UL ] = { 1UL, 8UL, FD_ARBFILTER_PFX_PER_PROG_MAX };
+  volatile ulong sink = 0UL;
+
+  for( ulong c=0UL; c<3UL; c++ ) {
+    ulong n = counts[ c ];
+
+    uchar key[ 32UL ];
+    test_key( key, 900UL+n, 61U );
+    fd_arbfilter_prog_ent_t ent[ 1UL ];
+    memset( ent, 0, sizeof(ent) );
+    memcpy( ent[ 0 ].key, key, 32UL );
+    ent[ 0 ].pfx_cnt = (uchar)n;
+    for( ulong j=0UL; j<n; j++ ) {
+      ent[ 0 ].pfx_len   [ j ]    = 1U;
+      ent[ 0 ].pfx_data  [ j ][0] = (uchar)j;
+      ent[ 0 ].pfx_bitmap[ j ]    = 1UL<<0;
+    }
+    FD_TEST( fd_arbfilter_prog_set( f, 1UL, ent )==0 );
+    ulong slot = fd_arbfilter_prog_idx( f, key );
+    FD_TEST( slot!=ULONG_MAX );
+    fd_arbfilter_prog_t const * prog = &f->prog[ slot ];
+
+    for( ulong miss=0UL; miss<2UL; miss++ ) {
+      uchar data[ 1UL ] = { miss ? 0xffU : (uchar)( n-1UL ) };
+      double best = 0.0;
+      for( ulong r=0UL; r<ROUNDS; r++ ) {
+        struct timespec t0, t1;
+        clock_gettime( CLOCK_MONOTONIC, &t0 );
+        for( ulong i=0UL; i<LOOKUPS; i++ ) {
+          fd_arbfilter_pfx_t const * hit = NULL;
+          sink += (ulong)arbfilter_pfx_match( f, prog, data, 1UL, &hit );
+        }
+        clock_gettime( CLOCK_MONOTONIC, &t1 );
+        double ns = ( (double)( t1.tv_sec - t0.tv_sec )*1e9 + (double)( t1.tv_nsec - t0.tv_nsec ) ) / (double)LOOKUPS;
+        if( !r || ns<best ) best = ns;
+      }
+      FD_LOG_NOTICE(( "BENCH pfx %-4s %6.2f ns/查询  %5.2f ns/规则（%lu 条规则）",
+                      miss ? "miss" : "last", best, best/(double)n, n ));
+    }
+  }
+  FD_LOG_NOTICE(( "BENCH pfx sink %lu", (ulong)sink ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -1197,6 +1327,7 @@ main( int     argc,
     static uchar bench_mem[ 1UL<<20 ] __attribute__((aligned(4096)));
     memset( bench_mem, 0, sizeof(bench_mem) );
     bench_collect( bench_mem );
+    bench_pfx( bench_mem );
     fd_halt();
     return 0;
   }
@@ -1213,6 +1344,7 @@ main( int     argc,
 
   test_new_join        ( mem );
   test_prog_set        ( mem );
+  test_prog_set_pfx_pool( mem );
   test_acct_set        ( mem );
   test_pfx_match       ( mem );
   test_match           ( mem );
