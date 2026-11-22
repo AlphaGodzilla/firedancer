@@ -205,8 +205,8 @@ fd_topo_obj_callbacks_t fd_obj_cb_txncache = {
   .new       = txncache_new,
 };
 
-/* arbfilter 没有可调参数：一张固定大小的程序 id 集合、一张固定大小的
-   热账户表和三个计数器。它属于验证器拓扑，因此注册在 fd_firedancer 里，
+/* arbfilter 没有可调参数：一张固定大小的程序表（程序 id + 指令前缀区）、
+   一张固定大小的热账户表和一组计数器。它属于验证器拓扑，因此注册在 fd_firedancer 里，
    与 accdb/txncache/banks 等对象一样只被 firedancer/firedancer-dev 链接。 */
 
 static ulong

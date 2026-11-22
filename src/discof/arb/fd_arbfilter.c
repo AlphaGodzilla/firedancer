@@ -1,5 +1,6 @@
 #include "fd_arbfilter.h"
 
+#include <stddef.h>
 #include <string.h>
 
 /* 槽数与条目上限的分工见头文件：槽数固定且是 2 的幂，条目上限不超过
@@ -14,20 +15,37 @@ FD_STATIC_ASSERT( FD_ARBFILTER_PROG_ENTRY_MAX>0UL,                              
 FD_STATIC_ASSERT( FD_ARBFILTER_PROG_ENTRY_MAX*2UL<=FD_ARBFILTER_PROG_SLOT_MAX, prog_load_factor );
 FD_STATIC_ASSERT( FD_ARBFILTER_ACCT_ENTRY_MAX*2UL<=FD_ARBFILTER_ACCT_SLOT_MAX, acct_load_factor );
 
-/* arbfilter_tbl_insert 把 key 与它的 tag 放进表里，重复的 key 只存一份且首个
-   出现的 tag 生效。返回 1 表示占用了新槽，0 表示 key 已经在表里（tag 保持
-   不变）。槽数不小于待插入 key 上限时循环一定能找到空槽，因此不会丢 key。 */
+/* 前缀区的容量按「程序条目铺满每程序上限」算，因此合法的 prog_set 请求
+   一定能装下；前缀坐标用 ushort 存，容量必须落在 ushort 之内。 */
+FD_STATIC_ASSERT( FD_ARBFILTER_PFX_MAX==FD_ARBFILTER_PFX_PER_PROG_MAX*FD_ARBFILTER_PROG_ENTRY_MAX, pfx_area_sz );
+FD_STATIC_ASSERT( FD_ARBFILTER_PFX_MAX<=65535UL,                                                  pfx_off_ushort );
+
+/* 表项与对象的字节布局是跨进程 ABI：fd crate（Rust）逐位镜像同一份布局，
+   任何一处改动都必须同步两边并把 FD_ARBFILTER_MAGIC 的版本号加一。 */
+FD_STATIC_ASSERT( sizeof(fd_arbfilter_pfx_t )==24UL, pfx_layout  );
+FD_STATIC_ASSERT( sizeof(fd_arbfilter_ent_t )==33UL, ent_layout  );
+FD_STATIC_ASSERT( sizeof(fd_arbfilter_prog_t)==36UL, prog_layout );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_prog_t,pfx_off)==32UL, prog_pfx_off );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,prog    )==    32UL, shmem_prog      );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,pfx_cnt )==  4640UL, shmem_pfx_cnt   );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,pfx     )==  4648UL, shmem_pfx       );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,acct_mask)== 16936UL, shmem_acct_mask );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,acct    )== 16952UL, shmem_acct      );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,stat_prog)== 84536UL, shmem_stat_prog );
+FD_STATIC_ASSERT( sizeof(fd_arbfilter_shmem_t)==84616UL,             shmem_layout    );
+
+/* arbfilter_acct_insert 把 key 放进热账户表，重复的 key 只存一份。返回 1 表示
+   占用了新槽，0 表示 key 已经在表里。槽数不小于待插入 key 上限时循环一定能
+   找到空槽，因此不会丢 key。 */
 
 static inline int
-arbfilter_tbl_insert( fd_arbfilter_ent_t * ent,
-                      ulong                mask,
-                      uchar const *        key,
-                      uchar                tag ) {
+arbfilter_acct_insert( fd_arbfilter_ent_t * ent,
+                       ulong                mask,
+                       uchar const *        key ) {
   ulong idx = arbfilter_hash( key ) & mask;
   for( ulong probe=0UL; probe<=mask; probe++ ) {
     if( FD_LIKELY( !ent[ idx ].used ) ) {
       memcpy( ent[ idx ].key, key, 32UL );
-      ent[ idx ].tag  = tag;
       ent[ idx ].used = 1;
       return 1;
     }
@@ -35,6 +53,23 @@ arbfilter_tbl_insert( fd_arbfilter_ent_t * ent,
     idx = (idx+1UL) & mask;
   }
   return 0;
+}
+
+/* arbfilter_prog_insert 在程序表里为 key 找一个空槽，返回槽号；key 已经在
+   表里时返回 ULONG_MAX（调用方按「重复的程序 id 只存一份、首个出现的那组
+   前缀生效」处理）。 */
+
+static inline ulong
+arbfilter_prog_insert( fd_arbfilter_prog_t * prog,
+                       ulong                 mask,
+                       uchar const *         key ) {
+  ulong idx = arbfilter_hash( key ) & mask;
+  for( ulong probe=0UL; probe<=mask; probe++ ) {
+    if( FD_LIKELY( !prog[ idx ].used ) ) return idx;
+    if( FD_UNLIKELY( fd_memeq( prog[ idx ].key, key, 32UL ) ) ) return ULONG_MAX;
+    idx = (idx+1UL) & mask;
+  }
+  return ULONG_MAX;
 }
 
 /* arbfilter_ver_load 读取配置表的 seqlock 序号。奇数表示某个写方正在替换
@@ -110,6 +145,7 @@ fd_arbfilter_new( void * shmem ) {
   f->version   = 0UL;
   f->prog_mask = FD_ARBFILTER_PROG_SLOT_MAX-1UL;
   f->prog_cnt  = 0UL;
+  f->pfx_cnt   = 0UL;
   f->acct_mask = FD_ARBFILTER_ACCT_SLOT_MAX-1UL;
   f->acct_cnt  = 0UL;
 
@@ -137,24 +173,58 @@ fd_arbfilter_join( void * shmem ) {
 }
 
 int
-fd_arbfilter_prog_set( fd_arbfilter_shmem_t * f,
-                       ulong                  cnt,
-                       uchar const            (*ids)[ 32UL ],
-                       uchar const *          tags ) {
+fd_arbfilter_prog_set( fd_arbfilter_shmem_t *          f,
+                       ulong                          cnt,
+                       fd_arbfilter_prog_ent_t const * ents ) {
   if( FD_UNLIKELY( cnt>FD_ARBFILTER_PROG_ENTRY_MAX ) ) return -1;
+
+  /* 越界检查全部在写入前完成：任何一个条目非法都让整次请求失败，运行中的
+     表保持原样，不会留下半套配置。 */
+  ulong pfx_total = 0UL;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_arbfilter_prog_ent_t const * ent = &ents[ i ];
+    if( FD_UNLIKELY( (ulong)ent->pfx_cnt>FD_ARBFILTER_PFX_PER_PROG_MAX ) ) return -1;
+    if( FD_UNLIKELY( !ent->pfx_cnt ) ) return -1; /* 每条规则都必须有前缀与位图 */
+    for( ulong j=0UL; j<(ulong)ent->pfx_cnt; j++ ) {
+      ulong len = (ulong)ent->pfx_len[ j ];
+      if( FD_UNLIKELY( !len || len>FD_ARBFILTER_PFX_SZ_MAX ) ) return -1;
+    }
+    pfx_total += (ulong)ent->pfx_cnt;
+  }
+  if( FD_UNLIKELY( pfx_total>FD_ARBFILTER_PFX_MAX ) ) return -1;
 
   ulong ver  = arbfilter_ver_begin( f );
   ulong mask = f->prog_mask;
 
-  /* 先把 prog_cnt 置 0 再填表：即使读方读到替换中的内容，也不会看到超出
-     prog_cnt 的条目。 */
+  /* 先把两个计数置 0 再清表：即使读方读到替换中的内容，也不会看到超出
+     计数的条目。 */
   f->prog_cnt = 0UL;
+  f->pfx_cnt  = 0UL;
   memset( f->prog, 0, sizeof(f->prog) );
+  memset( f->pfx,  0, sizeof(f->pfx) );
 
-  ulong used = 0UL;
-  for( ulong i=0UL; i<cnt; i++ )
-    used += (ulong)arbfilter_tbl_insert( f->prog, mask, ids[ i ], tags ? tags[ i ] : 0U );
+  ulong used     = 0UL;
+  ulong pfx_used = 0UL;
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_arbfilter_prog_ent_t const * ent  = &ents[ i ];
+    ulong                           slot = arbfilter_prog_insert( f->prog, mask, ent->key );
+    if( FD_UNLIKELY( slot==ULONG_MAX ) ) continue; /* 重复的程序 id：首个生效 */
 
+    fd_arbfilter_prog_t * prog = &f->prog[ slot ];
+    memcpy( prog->key, ent->key, 32UL );
+    prog->pfx_off = (ushort)pfx_used;
+    prog->pfx_cnt = ent->pfx_cnt;
+    for( ulong j=0UL; j<(ulong)ent->pfx_cnt; j++ ) {
+      fd_arbfilter_pfx_t * pfx = &f->pfx[ pfx_used++ ];
+      pfx->len    = ent->pfx_len[ j ];
+      pfx->bitmap = ent->pfx_bitmap[ j ];
+      memcpy( pfx->pfx, ent->pfx_data[ j ], FD_ARBFILTER_PFX_SZ_MAX );
+    }
+    prog->used = 1;
+    used++;
+  }
+
+  f->pfx_cnt  = pfx_used;
   f->prog_cnt = used;
   arbfilter_ver_end( f, ver );
   return 0;
@@ -163,8 +233,7 @@ fd_arbfilter_prog_set( fd_arbfilter_shmem_t * f,
 int
 fd_arbfilter_acct_set( fd_arbfilter_shmem_t * f,
                        ulong                  cnt,
-                       uchar const            (*keys)[ 32UL ],
-                       uchar const *          tags ) {
+                       uchar const            (*keys)[ 32UL ] ) {
   if( FD_UNLIKELY( cnt>FD_ARBFILTER_ACCT_ENTRY_MAX ) ) return -1;
 
   ulong ver  = arbfilter_ver_begin( f );
@@ -175,7 +244,7 @@ fd_arbfilter_acct_set( fd_arbfilter_shmem_t * f,
 
   ulong used = 0UL;
   for( ulong i=0UL; i<cnt; i++ )
-    used += (ulong)arbfilter_tbl_insert( f->acct, mask, keys[ i ], tags ? tags[ i ] : 0U );
+    used += (ulong)arbfilter_acct_insert( f->acct, mask, keys[ i ] );
 
   f->acct_cnt = used;
   arbfilter_ver_end( f, ver );
@@ -194,7 +263,7 @@ fd_arbfilter_prog_idx( fd_arbfilter_shmem_t const * f,
       continue;
     }
 
-    ulong res = arbfilter_tbl_find( f->prog, mask, key, NULL );
+    ulong res = arbfilter_prog_find( f->prog, mask, key );
 
     if( FD_LIKELY( arbfilter_ver_load( f )==ver ) ) return res;
   }
@@ -213,7 +282,7 @@ fd_arbfilter_acct_idx( fd_arbfilter_shmem_t const * f,
       continue;
     }
 
-    ulong res = arbfilter_tbl_find( f->acct, mask, key, NULL );
+    ulong res = arbfilter_acct_find( f->acct, mask, key, NULL );
 
     if( FD_LIKELY( arbfilter_ver_load( f )==ver ) ) return res;
   }

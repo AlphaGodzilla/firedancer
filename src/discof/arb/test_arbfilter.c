@@ -1,7 +1,7 @@
 #include "fd_arbfilter.h"
 #include "fd_arbnotify.h"
 
-#include "../../util/fd_hash32.h"
+#include "../../flamenco/runtime/fd_runtime.h" /* fd_txn_instr_trace_t */
 
 #include <string.h>
 #include <time.h>
@@ -9,8 +9,9 @@
 #include <pthread.h>
 #endif
 
-/* 本文件验证 arbfilter 的两张配置表、seqlock 序号与匹配规则。所有用例
-   共用一块从工作区分配的内存区域，每个用例自己 new 一遍把它格式化。 */
+/* 本文件验证 arbfilter 的「程序 + 指令前缀」两张配置表、seqlock 序号与
+   判定规则，以及命中通知记录的定长布局。所有用例共用一块从工作区分配的内存
+   区域，每个用例自己 new 一遍把它格式化。 */
 
 /* test_key 把序号 i 写成一个可辨认的 32 字节 key，末尾字节让相邻 i 的
    key 不同，避免探针链上出现意外重复。 */
@@ -26,16 +27,6 @@ test_key( uchar *         key,
   key[ 31 ] = (uchar)(i*salt+1UL);
 }
 
-/* test_key_find 返回 key 在 keys[0..cnt) 里的下标，找不到返回 ULONG_MAX。 */
-
-static ulong
-test_key_find( uchar const (*keys)[ 32UL ],
-               ulong                  cnt,
-               uchar const *          key ) {
-  for( ulong i=0UL; i<cnt; i++ ) if( !memcmp( keys[ i ], key, 32UL ) ) return i;
-  return ULONG_MAX;
-}
-
 /* test_check_version 断言序号处于稳定状态（偶数），并且比上一次观察到的
    序号大。写方每次替换配置表都应该让序号前进 2。 */
 
@@ -47,6 +38,59 @@ test_check_version( fd_arbfilter_shmem_t const * f,
   FD_TEST( ver>prev );          /* 单调递增 */
   FD_TEST( !( (ver-prev) & 1UL ) );
   return ver;
+}
+
+/* test_prog_ent / test_prog_ent_bm 拼一条程序表输入项：一条程序 id 加一条
+   规则（前缀 + 账户位图）。每条规则都必须有前缀与位图，因此 len 必须 >=1；
+   位图默认全 0（命中后没有账户可发布，只用于判定/规则用例）。 */
+
+static void
+test_prog_ent_bm( fd_arbfilter_prog_ent_t * ent,
+                  uchar const *             key,
+                  uchar                     len,
+                  uchar const *             pfx,
+                  ulong                     bitmap ) {
+  memset( ent, 0, sizeof(*ent) );
+  memcpy( ent->key, key, 32UL );
+  FD_TEST( len>=1U && len<=FD_ARBFILTER_PFX_SZ_MAX );
+  ent->pfx_cnt      = 1U;
+  ent->pfx_len[ 0 ] = len;
+  memcpy( ent->pfx_data[ 0 ], pfx, (ulong)len );
+  ent->pfx_bitmap[ 0 ] = bitmap;
+}
+
+static void
+test_prog_ent( fd_arbfilter_prog_ent_t * ent,
+               uchar const *             key,
+               uchar                     len,
+               uchar const *             pfx ) {
+  test_prog_ent_bm( ent, key, len, pfx, 0UL );
+}
+
+/* test_trace 拼一条指令轨迹：program_id 是交易账户表下标，data 是这条指令
+   数据的前 len 个字节。账户映射默认空（acct_cnt 为 0）。 */
+
+static void
+test_trace( fd_txn_instr_trace_t * trace,
+            ulong                  program_id,
+            uchar                  len,
+            uchar const *          data ) {
+  memset( trace, 0, sizeof(*trace) );
+  trace->program_id = (uchar)program_id;
+  trace->data_len   = len;
+  if( FD_LIKELY( len ) ) memcpy( trace->data, data, (ulong)len );
+}
+
+/* test_trace_accts 给一条轨迹补上账户映射：指令的第 i 个账户对应交易账户表
+   的 accts[i]。arbfilter 的位图按指令内序号寻址，映射由这里提供。 */
+
+static void
+test_trace_accts( fd_txn_instr_trace_t * trace,
+                  ulong                  cnt,
+                  uchar const *          accts ) {
+  FD_TEST( cnt<=FD_TXN_INSTR_TRACE_ACCT_MAX );
+  trace->acct_cnt = (uchar)cnt;
+  for( ulong i=0UL; i<cnt; i++ ) trace->acct[ i ] = accts[ i ];
 }
 
 static void
@@ -62,9 +106,13 @@ test_new_join( void * mem ) {
   FD_TEST( f->version==0UL );
   FD_TEST( f->prog_mask==FD_ARBFILTER_PROG_SLOT_MAX-1UL );
   FD_TEST( f->prog_cnt==0UL );
+  FD_TEST( f->pfx_cnt==0UL );
   FD_TEST( f->acct_mask==FD_ARBFILTER_ACCT_SLOT_MAX-1UL );
   FD_TEST( f->acct_cnt==0UL );
-  FD_TEST( f->stat_emit==0UL && f->stat_skip==0UL && f->stat_ns==0UL && f->stat_published==0UL && f->stat_noacct==0UL );
+  FD_TEST( f->stat_prog==0UL && f->stat_pfxmiss==0UL && f->stat_acct==0UL );
+  FD_TEST( f->stat_skip==0UL && f->stat_published==0UL && f->stat_noacct==0UL );
+  FD_TEST( f->stat_traceovf==0UL && f->stat_bm_oor==0UL );
+  FD_TEST( f->stat_trunc==0UL && f->stat_ns==0UL );
 
   /* 未格式化的内存与错位的指针都必须被 join 拒绝。 */
   FD_TEST( !fd_arbfilter_join( NULL ) );
@@ -74,6 +122,15 @@ test_new_join( void * mem ) {
   FD_TEST( !fd_arbfilter_join( (uchar *)mem+1UL ) );
   FD_TEST( !fd_arbfilter_new( NULL ) );
   FD_TEST( !fd_arbfilter_new( (uchar *)mem+1UL ) );
+
+  /* 表项与对象的字节布局是跨进程 ABI（fd crate 逐位镜像同一份布局）。 */
+  FD_TEST( sizeof(fd_txn_instr_trace_t)==76UL );
+  FD_TEST( sizeof(fd_arbfilter_pfx_t )==24UL );
+  FD_TEST( sizeof(fd_arbfilter_ent_t )==33UL );
+  FD_TEST( sizeof(fd_arbfilter_prog_t)==36UL );
+  FD_TEST( sizeof(fd_arbfilter_rule_t)==41UL );
+  FD_TEST( sizeof(fd_arbfilter_prog_ent_t)==176UL );
+  FD_TEST( sizeof(fd_arbfilter_shmem_t)==84616UL );
 }
 
 static void
@@ -81,88 +138,107 @@ test_prog_set( void * mem ) {
   fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
   FD_TEST( f );
 
-  uchar ids[ FD_ARBFILTER_PROG_ENTRY_MAX ][ 32UL ];
-  for( ulong i=0UL; i<FD_ARBFILTER_PROG_ENTRY_MAX; i++ ) test_key( ids[ i ], i, 7U );
+  uchar prog_a[ 32UL ];
+  uchar prog_b[ 32UL ];
+  test_key( prog_a, 1UL, 7U );
+  test_key( prog_b, 2UL, 7U );
+
+  /* 程序 A 挂两条规则（1 字节与 8 字节各一条，说明不定长），程序 B 挂一条。 */
+  uchar pfx1[ 1UL ] = { 0x07U };
+  uchar pfx8[ 8UL ] = { 0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U, 0x77U, 0x88U };
+
+  fd_arbfilter_prog_ent_t ents[ 2UL ];
+  test_prog_ent( &ents[ 0 ], prog_a, 1U, pfx1 );
+  ents[ 0 ].pfx_cnt      = 2U;
+  ents[ 0 ].pfx_len[ 1 ] = 8U;
+  memcpy( ents[ 0 ].pfx_data[ 1 ], pfx8, 8UL );
+  ents[ 0 ].pfx_bitmap[ 1 ] = (1UL<<0)|(1UL<<2);
+  test_prog_ent_bm( &ents[ 1 ], prog_b, 1U, pfx1, 1UL<<3 );
 
   ulong ver = f->version;
-
-  /* 空集合不命中任何 key。 */
-  uchar probe[ 32UL ];
-  test_key( probe, 0UL, 7U );
-  FD_TEST( fd_arbfilter_prog_idx( f, probe )==ULONG_MAX );
-
-  /* 逐个加入，每次全部成员都能查到、未加入的都查不到。槽号是哈希探测
-     结果，与写入顺序无关，因此只断言命中与否。 */
-  for( ulong cnt=1UL; cnt<=FD_ARBFILTER_PROG_ENTRY_MAX; cnt++ ) {
-    FD_TEST( fd_arbfilter_prog_set( f, cnt, (uchar const (*)[32UL])ids, NULL )==0 );
-    FD_TEST( f->prog_cnt==cnt );
-    ver = test_check_version( f, ver );
-    for( ulong i=0UL; i<cnt; i++ )         FD_TEST( fd_arbfilter_prog_idx( f, ids[ i ] )!=ULONG_MAX );
-    for( ulong i=cnt; i<FD_ARBFILTER_PROG_ENTRY_MAX; i++ ) FD_TEST( fd_arbfilter_prog_idx( f, ids[ i ] )==ULONG_MAX );
-  }
-
-  /* 装到上限（64 个）之后，表里没有任何空槽以外的残留：所有成员命中。 */
-  FD_TEST( f->prog_cnt==FD_ARBFILTER_PROG_ENTRY_MAX );
-  for( ulong i=0UL; i<FD_ARBFILTER_PROG_ENTRY_MAX; i++ ) FD_TEST( fd_arbfilter_prog_idx( f, ids[ i ] )!=ULONG_MAX );
-
-  /* 越界：返回 -1 且表保持原样。 */
-  FD_TEST( fd_arbfilter_prog_set( f, FD_ARBFILTER_PROG_ENTRY_MAX+1UL, (uchar const (*)[32UL])ids, NULL )==-1 );
-  FD_TEST( f->prog_cnt==FD_ARBFILTER_PROG_ENTRY_MAX );
-  FD_TEST( fd_arbfilter_prog_idx( f, ids[ FD_ARBFILTER_PROG_ENTRY_MAX-1UL ] )!=ULONG_MAX );
-  FD_TEST( f->version==ver );
-
-  /* 重复 id 只存一份，且首个出现的 tag 生效。 */
-  uchar dup[ 4UL ][ 32UL ];
-  memcpy( dup[ 0 ], ids[ 0 ], 32UL );
-  memcpy( dup[ 1 ], ids[ 3 ], 32UL );
-  memcpy( dup[ 2 ], ids[ 0 ], 32UL );
-  memcpy( dup[ 3 ], ids[ 3 ], 32UL );
-  uchar dup_tags[ 4UL ] = { 5U, 6U, 7U, 8U };
-  FD_TEST( fd_arbfilter_prog_set( f, 4UL, (uchar const (*)[32UL])dup, dup_tags )==0 );
+  FD_TEST( fd_arbfilter_prog_set( f, 2UL, ents )==0 );
   ver = test_check_version( f, ver );
   FD_TEST( f->prog_cnt==2UL );
-  ulong dup_slot0 = fd_arbfilter_prog_idx( f, ids[ 0 ] );
-  ulong dup_slot3 = fd_arbfilter_prog_idx( f, ids[ 3 ] );
-  FD_TEST( dup_slot0!=ULONG_MAX );
-  FD_TEST( dup_slot3!=ULONG_MAX );
-  FD_TEST( f->prog[ dup_slot0 ].tag==5U );
-  FD_TEST( f->prog[ dup_slot3 ].tag==6U );
-  FD_TEST( fd_arbfilter_prog_idx( f, ids[ 1 ] )==ULONG_MAX );
+  FD_TEST( f->pfx_cnt==3UL );   /* A 两条规则 + B 一条规则 */
 
-  /* tag 随表项落位：装到条目上限后每个成员槽里的 tag 都是它自己的那个。
-     fd_arbfilter_prog_idx 给出的槽号就是要读 tag 的那个槽。 */
-  uchar tags[ FD_ARBFILTER_PROG_ENTRY_MAX ];
-  for( ulong i=0UL; i<FD_ARBFILTER_PROG_ENTRY_MAX; i++ ) tags[ i ] = (uchar)( 3UL*i+1UL );
-  FD_TEST( fd_arbfilter_prog_set( f, FD_ARBFILTER_PROG_ENTRY_MAX, (uchar const (*)[32UL])ids, tags )==0 );
-  ver = test_check_version( f, ver );
-  FD_TEST( f->prog_cnt==FD_ARBFILTER_PROG_ENTRY_MAX );
-  for( ulong i=0UL; i<FD_ARBFILTER_PROG_ENTRY_MAX; i++ ) {
-    ulong slot = fd_arbfilter_prog_idx( f, ids[ i ] );
-    FD_TEST( slot!=ULONG_MAX );
-    FD_TEST( f->prog[ slot ].tag==tags[ i ] );
-  }
+  /* 两个程序都能查到槽位，前缀区按安装顺序连续排布。 */
+  ulong slot_a = fd_arbfilter_prog_idx( f, prog_a );
+  ulong slot_b = fd_arbfilter_prog_idx( f, prog_b );
+  FD_TEST( slot_a!=ULONG_MAX );
+  FD_TEST( slot_b!=ULONG_MAX );
+  FD_TEST( f->prog[ slot_a ].pfx_cnt==2U );
+  FD_TEST( f->prog[ slot_b ].pfx_cnt==1U );
 
-  /* tags 为 NULL 时所有表项的 tag 都是 0。 */
-  FD_TEST( fd_arbfilter_prog_set( f, FD_ARBFILTER_PROG_ENTRY_MAX, (uchar const (*)[32UL])ids, NULL )==0 );
-  ver = test_check_version( f, ver );
-  for( ulong i=0UL; i<FD_ARBFILTER_PROG_ENTRY_MAX; i++ ) {
-    ulong slot = fd_arbfilter_prog_idx( f, ids[ i ] );
-    FD_TEST( slot!=ULONG_MAX );
-    FD_TEST( !f->prog[ slot ].tag );
-  }
+  ulong off = (ulong)f->prog[ slot_a ].pfx_off;
+  FD_TEST( off+2UL<=FD_ARBFILTER_PFX_MAX );
+  FD_TEST( f->pfx[ off     ].len==1U );
+  FD_TEST( f->pfx[ off     ].pfx[ 0 ]==0x07U );
+  FD_TEST( f->pfx[ off + 1UL ].len==8U );
+  FD_TEST( !memcmp( f->pfx[ off + 1UL ].pfx, pfx8, 8UL ) );
+  /* 位图跟着前缀落位：同一条规则的账户集合不能被别的规则覆盖。 */
+  FD_TEST( f->pfx[ off     ].bitmap==0UL );
+  FD_TEST( f->pfx[ off + 1UL ].bitmap==((1UL<<0)|(1UL<<2)) );
+  ulong off_b = (ulong)f->prog[ slot_b ].pfx_off;
+  FD_TEST( f->prog[ slot_b ].pfx_cnt==1U );
+  FD_TEST( f->pfx[ off_b ].bitmap==(1UL<<3) );
+  /* 前缀区尾部的字节必须是 0：记录里逐字节比较，尾部残留会误判。 */
+  FD_TEST( f->pfx[ off + 1UL ].pfx[ 0 ]==0x11U );
 
-  /* 整表替换成单项：旧成员立刻失效。 */
-  FD_TEST( fd_arbfilter_prog_set( f, 1UL, (uchar const (*)[32UL])&ids[ 5 ], NULL )==0 );
+  /* 重复的程序 id 只存一份，首个出现的那组前缀生效。 */
+  fd_arbfilter_prog_ent_t dup[ 2UL ];
+  test_prog_ent( &dup[ 0 ], prog_a, 1U, pfx1 );
+  test_prog_ent( &dup[ 1 ], prog_a, 1U, pfx8 ); /* 8 字节长于 pfx1，作为「第二个」被忽略 */
+  dup[ 1 ].pfx_len[ 0 ] = 1U;
+  dup[ 1 ].pfx_data[ 0 ][ 0 ] = 0x09U;
+  FD_TEST( fd_arbfilter_prog_set( f, 2UL, dup )==0 );
   ver = test_check_version( f, ver );
   FD_TEST( f->prog_cnt==1UL );
-  FD_TEST( fd_arbfilter_prog_idx( f, ids[ 5 ] )!=ULONG_MAX );
-  FD_TEST( fd_arbfilter_prog_idx( f, ids[ 6 ] )==ULONG_MAX );
+  FD_TEST( f->pfx_cnt==1UL );
+  slot_a = fd_arbfilter_prog_idx( f, prog_a );
+  FD_TEST( slot_a!=ULONG_MAX );
+  FD_TEST( f->pfx[ (ulong)f->prog[ slot_a ].pfx_off ].pfx[ 0 ]==0x07U );
 
-  /* 清空。 */
-  FD_TEST( fd_arbfilter_prog_set( f, 0UL, NULL, NULL )==0 );
+  /* 越界与非法输入一律失败，且不动运行中的表。 */
+  fd_arbfilter_prog_ent_t bad[ 1UL ];
+  test_prog_ent( &bad[ 0 ], prog_b, 1U, pfx1 );
+  /* 一条规则都没有的程序表项：结构上要求每条规则都说清指令与账户，拒绝安装。 */
+  bad[ 0 ].pfx_cnt = 0U;
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, bad )==-1 );
+  bad[ 0 ].pfx_cnt = (uchar)( FD_ARBFILTER_PFX_PER_PROG_MAX+1UL );
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, bad )==-1 );
+  bad[ 0 ].pfx_cnt = 1U;
+  bad[ 0 ].pfx_len[ 0 ] = 0U;
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, bad )==-1 );
+  bad[ 0 ].pfx_len[ 0 ] = (uchar)( FD_ARBFILTER_PFX_SZ_MAX+1UL );
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, bad )==-1 );
+  FD_TEST( fd_arbfilter_prog_set( f, FD_ARBFILTER_PROG_ENTRY_MAX+1UL, ents )==-1 );
+  FD_TEST( f->version==ver );      /* 失败的请求不推进序号 */
+  FD_TEST( f->prog_cnt==1UL );     /* 表保持原样 */
+
+  /* 空请求清空程序表与前缀区。 */
+  FD_TEST( fd_arbfilter_prog_set( f, 0UL, NULL )==0 );
   ver = test_check_version( f, ver );
   FD_TEST( f->prog_cnt==0UL );
-  FD_TEST( fd_arbfilter_prog_idx( f, ids[ 5 ] )==ULONG_MAX );
+  FD_TEST( f->pfx_cnt==0UL );
+  FD_TEST( fd_arbfilter_prog_idx( f, prog_a )==ULONG_MAX );
+
+  /* 装到条目上限：装载率 0.5，所有成员仍然命中，表外的 key 判为未命中。 */
+  fd_arbfilter_prog_ent_t full[ FD_ARBFILTER_PROG_ENTRY_MAX ];
+  uchar full_key[ FD_ARBFILTER_PROG_ENTRY_MAX ][ 32UL ];
+  for( ulong i=0UL; i<FD_ARBFILTER_PROG_ENTRY_MAX; i++ ) {
+    test_key( full_key[ i ], 100UL+i, 11U );
+    test_prog_ent( &full[ i ], full_key[ i ], 1U, pfx1 );
+  }
+  FD_TEST( fd_arbfilter_prog_set( f, FD_ARBFILTER_PROG_ENTRY_MAX, full )==0 );
+  ver = test_check_version( f, ver );
+  FD_TEST( f->prog_cnt==FD_ARBFILTER_PROG_ENTRY_MAX );
+  FD_TEST( f->pfx_cnt==FD_ARBFILTER_PROG_ENTRY_MAX );
+  for( ulong i=0UL; i<FD_ARBFILTER_PROG_ENTRY_MAX; i++ )
+    FD_TEST( fd_arbfilter_prog_idx( f, full_key[ i ] )!=ULONG_MAX );
+  uchar absent[ 32UL ];
+  test_key( absent, FD_ARBFILTER_PROG_ENTRY_MAX+17UL, 11U );
+  FD_TEST( fd_arbfilter_prog_idx( f, absent )==ULONG_MAX );
+  (void)ver;
 }
 
 static void
@@ -177,33 +253,28 @@ test_acct_set( void * mem ) {
 
   /* 少量热账户：全部命中，未列出的 key 不命中。 */
   ulong cnt = 64UL;
-  FD_TEST( fd_arbfilter_acct_set( f, cnt, (uchar const (*)[32UL])keys, NULL )==0 );
+  FD_TEST( fd_arbfilter_acct_set( f, cnt, (uchar const (*)[32UL])keys )==0 );
   ver = test_check_version( f, ver );
   FD_TEST( f->acct_cnt==cnt );
   for( ulong i=0UL; i<cnt; i++ ) FD_TEST( fd_arbfilter_acct_idx( f, keys[ i ] )!=ULONG_MAX );
   for( ulong i=cnt; i<cnt+64UL; i++ ) FD_TEST( fd_arbfilter_acct_idx( f, keys[ i ] )==ULONG_MAX );
 
-  /* 重复 key 只存一份，且首个出现的 tag 生效。 */
+  /* 重复 key 只存一份。 */
   uchar dup[ 4UL ][ 32UL ];
   memcpy( dup[ 0 ], keys[ 0 ], 32UL );
   memcpy( dup[ 1 ], keys[ 7 ], 32UL );
   memcpy( dup[ 2 ], keys[ 0 ], 32UL );
   memcpy( dup[ 3 ], keys[ 7 ], 32UL );
-  uchar dup_tags[ 4UL ] = { 11U, 12U, 13U, 14U };
-  FD_TEST( fd_arbfilter_acct_set( f, 4UL, (uchar const (*)[32UL])dup, dup_tags )==0 );
+  FD_TEST( fd_arbfilter_acct_set( f, 4UL, (uchar const (*)[32UL])dup )==0 );
   ver = test_check_version( f, ver );
   FD_TEST( f->acct_cnt==2UL );
-  ulong dup_slot0 = fd_arbfilter_acct_idx( f, keys[ 0 ] );
-  ulong dup_slot7 = fd_arbfilter_acct_idx( f, keys[ 7 ] );
-  FD_TEST( dup_slot0!=ULONG_MAX );
-  FD_TEST( dup_slot7!=ULONG_MAX );
-  FD_TEST( f->acct[ dup_slot0 ].tag==11U );
-  FD_TEST( f->acct[ dup_slot7 ].tag==12U );
+  FD_TEST( fd_arbfilter_acct_idx( f, keys[ 0 ] )!=ULONG_MAX );
+  FD_TEST( fd_arbfilter_acct_idx( f, keys[ 7 ] )!=ULONG_MAX );
   FD_TEST( fd_arbfilter_acct_idx( f, keys[ 1 ] )==ULONG_MAX );
 
   /* 边界：装到条目上限。装载率因此只有 0.5，所有成员仍然命中，表外的
      key 在走完它所在的那条探测链之后判为未命中。 */
-  FD_TEST( fd_arbfilter_acct_set( f, FD_ARBFILTER_ACCT_ENTRY_MAX, (uchar const (*)[32UL])keys, NULL )==0 );
+  FD_TEST( fd_arbfilter_acct_set( f, FD_ARBFILTER_ACCT_ENTRY_MAX, (uchar const (*)[32UL])keys )==0 );
   ver = test_check_version( f, ver );
   FD_TEST( f->acct_cnt==FD_ARBFILTER_ACCT_ENTRY_MAX );
   for( ulong i=0UL; i<FD_ARBFILTER_ACCT_ENTRY_MAX; i++ ) FD_TEST( fd_arbfilter_acct_idx( f, keys[ i ] )!=ULONG_MAX );
@@ -211,626 +282,712 @@ test_acct_set( void * mem ) {
   test_key( absent, FD_ARBFILTER_ACCT_ENTRY_MAX+17UL, 11U );
   FD_TEST( fd_arbfilter_acct_idx( f, absent )==ULONG_MAX );
 
-  /* tag 随表项落位：整表带 tags 安装后每个槽里的 tag 就是它自己的那个；tags
-     为 NULL 时全部为 0。 */
-  uchar tags[ FD_ARBFILTER_ACCT_ENTRY_MAX ];
-  for( ulong i=0UL; i<FD_ARBFILTER_ACCT_ENTRY_MAX; i++ ) tags[ i ] = (uchar)( (7UL*i+3UL) & 0xFFUL );
-  FD_TEST( fd_arbfilter_acct_set( f, FD_ARBFILTER_ACCT_ENTRY_MAX, (uchar const (*)[32UL])keys, tags )==0 );
-  ver = test_check_version( f, ver );
-  for( ulong i=0UL; i<FD_ARBFILTER_ACCT_ENTRY_MAX; i++ ) {
-    ulong slot = fd_arbfilter_acct_idx( f, keys[ i ] );
-    FD_TEST( slot!=ULONG_MAX );
-    FD_TEST( f->acct[ slot ].tag==tags[ i ] );
-  }
-  FD_TEST( fd_arbfilter_acct_set( f, FD_ARBFILTER_ACCT_ENTRY_MAX, (uchar const (*)[32UL])keys, NULL )==0 );
-  ver = test_check_version( f, ver );
-  for( ulong i=0UL; i<FD_ARBFILTER_ACCT_ENTRY_MAX; i++ ) {
-    ulong slot = fd_arbfilter_acct_idx( f, keys[ i ] );
-    FD_TEST( slot!=ULONG_MAX );
-    FD_TEST( !f->acct[ slot ].tag );
-  }
-
-  /* 越界：返回 -1 且表保持原样。 */
-  FD_TEST( fd_arbfilter_acct_set( f, FD_ARBFILTER_ACCT_ENTRY_MAX+1UL, (uchar const (*)[32UL])keys, NULL )==-1 );
-  FD_TEST( f->acct_cnt==FD_ARBFILTER_ACCT_ENTRY_MAX );
+  /* 条目数超限：失败且表保持原样。 */
+  FD_TEST( fd_arbfilter_acct_set( f, FD_ARBFILTER_ACCT_ENTRY_MAX+1UL, (uchar const (*)[32UL])keys )==-1 );
   FD_TEST( f->version==ver );
+  FD_TEST( f->acct_cnt==FD_ARBFILTER_ACCT_ENTRY_MAX );
 
-  /* 清空。 */
-  FD_TEST( fd_arbfilter_acct_set( f, 0UL, NULL, NULL )==0 );
+  /* 空请求清空热账户表。 */
+  FD_TEST( fd_arbfilter_acct_set( f, 0UL, NULL )==0 );
   ver = test_check_version( f, ver );
   FD_TEST( f->acct_cnt==0UL );
   for( ulong i=0UL; i<8UL; i++ ) FD_TEST( fd_arbfilter_acct_idx( f, keys[ i ] )==ULONG_MAX );
+  (void)ver;
 }
 
-/* test_txn_init 把 mem 清零成一条只填了解析结果的交易：指令数与静态账户
-   数由调用方指定，其余字段（包括账户地址区偏移）由用例自己补齐。 */
+/* test_pfx_match 单测前缀匹配本身：不定长（1 字节与 8 字节）、指令数据比
+   前缀短、以及「表项一条规则都没有时一律不匹配」的防御分支。 */
 
-static fd_txn_t *
-test_txn_init( uchar * mem,
-               ulong   instr_cnt,
-               ulong   acct_addr_cnt ) {
-  fd_txn_t * txn = (fd_txn_t *)mem;
-  memset( txn, 0, fd_txn_footprint( instr_cnt, 0UL ) );
-  txn->transaction_version = FD_TXN_VLEGACY;
-  txn->instr_cnt           = (ushort)instr_cnt;
-  txn->acct_addr_cnt       = (ushort)acct_addr_cnt;
-  return txn;
+static void
+test_pfx_match( void * mem ) {
+  fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
+  FD_TEST( f );
+
+  uchar prog_a[ 32UL ];
+  uchar prog_b[ 32UL ];
+  test_key( prog_a, 21UL, 3U );
+  test_key( prog_b, 22UL, 3U );
+
+  uchar pfx1[ 1UL ] = { 0x07U };
+  uchar pfx8[ 8UL ] = { 0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U, 0x77U, 0x88U };
+  fd_arbfilter_prog_ent_t ents[ 2UL ];
+  test_prog_ent( &ents[ 0 ], prog_a, 1U, pfx1 );
+  ents[ 0 ].pfx_cnt      = 2U;
+  ents[ 0 ].pfx_len[ 1 ] = 8U;
+  memcpy( ents[ 0 ].pfx_data[ 1 ], pfx8, 8UL );
+  test_prog_ent_bm( &ents[ 1 ], prog_b, 1U, pfx1, 1UL<<1 );
+  FD_TEST( fd_arbfilter_prog_set( f, 2UL, ents )==0 );
+
+  ulong slot_a = fd_arbfilter_prog_idx( f, prog_a );
+  ulong slot_b = fd_arbfilter_prog_idx( f, prog_b );
+  FD_TEST( slot_a!=ULONG_MAX && slot_b!=ULONG_MAX );
+
+  fd_arbfilter_pfx_t const * hit = NULL;
+
+  /* 1 字节前缀：指令数据恰好以它开头就命中。 */
+  uchar d7[ 1UL ] = { 0x07U };
+  FD_TEST( arbfilter_pfx_match( f, &f->prog[ slot_a ], d7, 1UL, &hit ) );
+  FD_TEST( hit && hit->len==1U && hit->pfx[ 0 ]==0x07U );
+
+  /* 同一个程序的另一条前缀：8 字节，逐字节比完才命中。 */
+  uchar d8[ 8UL ] = { 0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U, 0x77U, 0x88U };
+  hit = NULL;
+  FD_TEST( arbfilter_pfx_match( f, &f->prog[ slot_a ], d8, 8UL, &hit ) );
+  FD_TEST( hit && hit->len==8U && !memcmp( hit->pfx, d8, 8UL ) );
+
+  /* 前缀比指令数据长：不匹配（前缀是「必须以这几个字节开头」，不做模糊匹配）。 */
+  hit = NULL;
+  FD_TEST( !arbfilter_pfx_match( f, &f->prog[ slot_a ], d8, 4UL, &hit ) );
+  FD_TEST( !arbfilter_pfx_match( f, &f->prog[ slot_a ], d8, 0UL, &hit ) );
+
+  /* 前缀与数据长度相同但内容不同：不匹配。 */
+  uchar d9[ 8UL ] = { 0x11U, 0x22U, 0x33U, 0x44U, 0x55U, 0x66U, 0x77U, 0x99U };
+  FD_TEST( !arbfilter_pfx_match( f, &f->prog[ slot_a ], d9, 8UL, &hit ) );
+
+  /* 前缀区里带的位图要能被原样读回（同一程序的多条规则各带自己的位图）。 */
+  hit = NULL;
+  FD_TEST( arbfilter_pfx_match( f, &f->prog[ slot_b ], d7, 1UL, &hit ) );
+  FD_TEST( hit && hit->bitmap==(1UL<<1) );
+
+  /* pfx_cnt==0 的表项：prog_set 会拒绝安装，这里直接把字段清掉，钉住判定侧
+     的防御分支——一律不匹配，而不是「任意指令命中」。 */
+  f->prog[ slot_b ].pfx_cnt = 0U;
+  hit = (fd_arbfilter_pfx_t const *)1;
+  FD_TEST( !arbfilter_pfx_match( f, &f->prog[ slot_b ], d9, 8UL, &hit ) );
+  FD_TEST( !hit );
 }
+
+/* test_match 覆盖判定规则本身。一笔典型交易用 5 个账户：付款方、两个被关注
+   的程序、一个池账户、一个热账户。 */
 
 static void
 test_match( void * mem ) {
   fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
   FD_TEST( f );
 
-  uchar prog_key [ 32UL ]; /* 在程序表里 */
-  uchar hot_key  [ 32UL ]; /* 在热账户表里 */
-  uchar pad_key  [ 32UL ]; /* 只在账户列表里 */
-  uchar pad2_key [ 32UL ];
-  test_key( prog_key,  3UL, 21U );
-  test_key( hot_key,   4UL, 21U );
-  test_key( pad_key,   5UL, 21U );
-  test_key( pad2_key,  6UL, 21U );
+  uchar payer [ 32UL ];
+  uchar prog_a[ 32UL ];
+  uchar prog_b[ 32UL ];
+  uchar pool  [ 32UL ];
+  uchar hot   [ 32UL ];
+  test_key( payer,  31UL, 5U );
+  test_key( prog_a, 32UL, 5U );
+  test_key( prog_b, 33UL, 5U );
+  test_key( pool,   34UL, 5U );
+  test_key( hot,    35UL, 5U );
 
-  uchar prog_ids[ 1UL ][ 32UL ];
-  uchar hot_keys[ 1UL ][ 32UL ];
-  memcpy( prog_ids[ 0 ], prog_key,  32UL );
-  memcpy( hot_keys[ 0 ],  hot_key,  32UL );
-  FD_TEST( fd_arbfilter_prog_set( f, 1UL, (uchar const (*)[32UL])prog_ids, NULL )==0 );
-  FD_TEST( fd_arbfilter_acct_set( f, 1UL, (uchar const (*)[32UL])hot_keys , NULL )==0 );
+  uchar pfx1[ 1UL ] = { 0x07U };
+  fd_arbfilter_prog_ent_t ents[ 2UL ];
+  test_prog_ent( &ents[ 0 ], prog_a, 1U, pfx1 );
+  uchar pfx9[ 1UL ] = { 0x09U };
+  test_prog_ent( &ents[ 1 ], prog_b, 1U, pfx9 );
+  FD_TEST( fd_arbfilter_prog_set( f, 2UL, ents )==0 );
 
-  /* 每个用例用最小账户列表，只让被测规则成立，避免其它规则顺带命中。 */
+  /* 本用例只验证规则匹配，因此不装热账户表：装了之后「程序命中但前缀不中」
+     会按设计落回账户表，位掩码里会多一位 HOT_ACCOUNT。账户表兜底的用例在
+     test_match_acc_fallback。 */
 
-  /* R1 + R2：账户列表 [0]=付款方 [1]=指令 0 的程序，该程序在程序表里，
-     因此它同时让 R1（指令直调）与 R2（程序出现在账户列表里）成立；列表
-     里没有热账户，R3 不成立。 */
-  fd_acct_addr_t list_r1[ 2UL ];
-  memset( list_r1, 0, sizeof(list_r1) );
-  memcpy( list_r1[ 0 ].b, pad_key,  32UL );
-  memcpy( list_r1[ 1 ].b, prog_key, 32UL );
+  uchar accs[ 5UL ][ 32UL ];
+  memcpy( accs[ 0 ], payer,  32UL );
+  memcpy( accs[ 1 ], prog_a, 32UL );
+  memcpy( accs[ 2 ], prog_b, 32UL );
+  memcpy( accs[ 3 ], pool,   32UL );
+  memcpy( accs[ 4 ], hot,    32UL );
 
-  uchar txn_mem[ 512UL ] __attribute__((aligned(alignof(fd_txn_t))));
-  fd_txn_t * txn = test_txn_init( txn_mem, 1UL, 2UL );
-  txn->instr[ 0 ].program_id = 1U;
-  FD_TEST( fd_arbfilter_match( f, txn, NULL, (uchar const *)list_r1, 2UL )==( FD_ARBFILTER_BIT_PROG_DIRECT|FD_ARBFILTER_BIT_PROG_ACCOUNT ) );
+  fd_txn_instr_trace_t trace[ 4UL ];
+  fd_arbfilter_rule_t  rules[ 4UL ];
+  ulong                rule_cnt = 0UL;
+  uchar                keys[ 8UL ][ 32UL ];
+  ulong                key_cnt  = 0UL;
 
-  /* R2 单独成立：顶层指令调用列表里的另一个程序，而程序表成员只是被
-     传进账户列表，等价于这笔交易对 DEX 程序发起了 CPI。 */
-  txn->instr[ 0 ].program_id = 0U;
-  FD_TEST( fd_arbfilter_match( f, txn, NULL, (uchar const *)list_r1, 2UL )==FD_ARBFILTER_BIT_PROG_ACCOUNT );
+  uchar d7[ 1UL ] = { 0x07U };
+  uchar d8[ 1UL ] = { 0x08U };
 
-  /* 只有热账户命中、完全不涉及关注程序：过滤逻辑先查程序表，程序表没命中就
-     短路，热账户表一条也不探测，因此结果为 0。池账户只会被它自己的程序改
-     动，而那个程序必然出现在账户列表里，所以这类短路不会漏掉真实的池子更新。 */
-  fd_acct_addr_t list_r3[ 2UL ];
-  memset( list_r3, 0, sizeof(list_r3) );
-  memcpy( list_r3[ 0 ].b, pad_key, 32UL );
-  memcpy( list_r3[ 1 ].b, hot_key, 32UL );
-  FD_TEST( fd_arbfilter_match( f, txn, NULL, (uchar const *)list_r3, 2UL )==0UL );
+  /* 1）程序在表里且前缀匹配 → PROG_PREFIX，规则带上命中的那条前缀。 */
+  test_trace( &trace[ 0 ], 1UL, 1U, d7 );
+  ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
+                                     NULL, NULL, NULL, 1,
+                                     trace, 1UL, 0,
+                                     rules, &rule_cnt, 4UL,
+                                     keys, NULL, &key_cnt, 8UL, NULL );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+  FD_TEST( rule_cnt==1UL );
+  FD_TEST( !memcmp( rules[ 0 ].program, prog_a, 32UL ) );
+  FD_TEST( rules[ 0 ].pfx_len==1U && rules[ 0 ].pfx[ 0 ]==0x07U );
 
-  /* 三条同时成立：指令直调程序表成员，它同时被记作 R2，列表里还有热账户。 */
-  fd_acct_addr_t list_all[ 2UL ];
-  memset( list_all, 0, sizeof(list_all) );
-  memcpy( list_all[ 0 ].b, hot_key,  32UL );
-  memcpy( list_all[ 1 ].b, prog_key, 32UL );
-  txn->instr[ 0 ].program_id = 1U;
-  FD_TEST( fd_arbfilter_match( f, txn, NULL, (uchar const *)list_all, 2UL )==( FD_ARBFILTER_BIT_PROG_DIRECT|FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
+  /* 2）程序命中但前缀不匹配 → 只有诊断位，没有规则（这笔交易会落到热账户表）。 */
+  test_trace( &trace[ 0 ], 1UL, 1U, d8 );
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
+                               NULL, NULL, NULL, 1,
+                               trace, 1UL, 0,
+                               rules, &rule_cnt, 4UL,
+                               keys, NULL, &key_cnt, 8UL, NULL );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PFX_MISS );
+  FD_TEST( rule_cnt==0UL );
 
-  /* 三条规则都不成立。 */
-  fd_acct_addr_t unrelated[ 2UL ];
-  memset( unrelated, 0, sizeof(unrelated) );
-  memcpy( unrelated[ 0 ].b, pad_key,  32UL );
-  memcpy( unrelated[ 1 ].b, pad2_key, 32UL );
-  txn->instr[ 0 ].program_id = 0U;
-  FD_TEST( fd_arbfilter_match( f, txn, NULL, (uchar const *)unrelated, 2UL )==0UL );
+  /* 3）程序命中、指令数据比前缀短 → 同样只是 PFX_MISS。 */
+  uchar d11[ 1UL ] = { 0x11U }; /* 8 字节前缀的首字节，数据只有 1 字节 */
+  test_trace( &trace[ 0 ], 1UL, 1U, d11 );
+  FD_TEST( fd_arbfilter_match( f, (uchar const *)accs, 5UL, trace, 1UL )==FD_ARBFILTER_BIT_PFX_MISS );
 
-  /* 空账户列表不命中，且不会越界读。 */
-  FD_TEST( fd_arbfilter_match( f, txn, NULL, (uchar const *)unrelated, 0UL )==0UL );
+  /* 4）另一个程序命中它自己的那条规则：规则里的前缀是 B 的 0x09，不是 A 的。 */
+  uchar d9[ 1UL ] = { 0x09U };
+  test_trace( &trace[ 0 ], 2UL, 1U, d9 );
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
+                               NULL, NULL, NULL, 1,
+                               trace, 1UL, 0,
+                               rules, &rule_cnt, 4UL,
+                               keys, NULL, &key_cnt, 8UL, NULL );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+  FD_TEST( rule_cnt==1UL );
+  FD_TEST( !memcmp( rules[ 0 ].program, prog_b, 32UL ) );
+  FD_TEST( rules[ 0 ].pfx_len==1U && rules[ 0 ].pfx[ 0 ]==0x09U );
 
-  /* accs 为 NULL 时改用交易线上的静态账户列表。只有热账户时不命中（程序表先行
-     短路）；把账户 1 换成程序表成员后 R1/R2 成立。 */
-  uchar payload[ 256UL ];
-  memset( payload, 0, sizeof(payload) );
-  memcpy( payload+64UL,      pad_key, 32UL );
-  memcpy( payload+64UL+32UL, hot_key,   32UL );
-  txn = test_txn_init( txn_mem, 1UL, 2UL );
-  txn->acct_addr_off = 64U;
-  txn->instr[ 0 ].program_id = 0U;
-  FD_TEST( fd_arbfilter_match( f, txn, payload, NULL, 0UL )==0UL );
+  /* 5）多条指令、多组规则：两个程序各命中一条规则，两条都要记下来。 */
+  test_trace( &trace[ 0 ], 1UL, 1U, d7 );
+  test_trace( &trace[ 1 ], 2UL, 1U, d9 );
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
+                               NULL, NULL, NULL, 1,
+                               trace, 2UL, 0,
+                               rules, &rule_cnt, 4UL,
+                               keys, NULL, &key_cnt, 8UL, NULL );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+  FD_TEST( rule_cnt==2UL );
 
-  /* 线上账户列表里的程序 id 同样能让 R1 成立。 */
-  memcpy( payload+64UL+32UL, prog_key, 32UL );
-  txn->instr[ 0 ].program_id = 1U;
-  FD_TEST( fd_arbfilter_match( f, txn, payload, NULL, 0UL )==( FD_ARBFILTER_BIT_PROG_DIRECT|FD_ARBFILTER_BIT_PROG_ACCOUNT ) );
+  /* 6）同一条指令在轨迹里重复出现：只记一条规则。 */
+  test_trace( &trace[ 0 ], 1UL, 1U, d7 );
+  test_trace( &trace[ 1 ], 1UL, 1U, d7 );
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
+                               NULL, NULL, NULL, 1,
+                               trace, 2UL, 0,
+                               rules, &rule_cnt, 4UL,
+                               keys, NULL, &key_cnt, 8UL, NULL );
+  FD_TEST( rule_cnt==1UL );
 
-  /* 指令的 program_id 越界（交易数据不一致）时跳过该指令，不读取账户
-     列表之外的内存。此时账户列表里也没有两张表的成员，结果为 0。 */
-  memset( payload+64UL, 0, 64UL );
-  test_key( payload+64UL,      40UL, 21U );
-  test_key( payload+64UL+32UL, 41UL, 21U );
-  txn->instr[ 0 ].program_id = 200U;
-  FD_TEST( fd_arbfilter_match( f, txn, payload, NULL, 0UL )==0UL );
+  /* 7）空轨迹、也没有热账户：不命中。 */
+  FD_TEST( fd_arbfilter_match( f, (uchar const *)accs, 5UL, NULL, 0UL )==0UL );
+  test_trace( &trace[ 0 ], 0UL, 0U, NULL ); /* 付款方不是关注程序 */
+  FD_TEST( fd_arbfilter_match( f, (uchar const *)accs, 5UL, trace, 1UL )==0UL );
+
+  /* 8）轨迹溢出标志不改变判定（只有统计用到它）：仍按已记录的指令判。 */
+  test_trace( &trace[ 0 ], 1UL, 1U, d7 );
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
+                               NULL, NULL, NULL, 1,
+                               trace, 1UL, 1 /* overflow */,
+                               rules, &rule_cnt, 4UL,
+                               keys, NULL, &key_cnt, 8UL, NULL );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+
+  /* 9）轨迹里的 program_id 越界（交易数据不一致）：跳过该条，不崩。 */
+  test_trace( &trace[ 0 ], 200UL, 1U, d7 );
+  FD_TEST( fd_arbfilter_match( f, (uchar const *)accs, 5UL, trace, 1UL )==0UL );
+  (void)pool;
 }
 
-/* test_match_empty 验证空过滤器对任何交易都返回 0，execrp 因此只累加
-   stat_skip。 */
+/* test_match_acc_fallback 覆盖第二段判定：程序表没命中（或程序命中而前缀全
+   不中）时，热账户表对「会被提交」的账户兜底。 */
 
 static void
-test_match_empty( void * mem ) {
+test_match_acc_fallback( void * mem ) {
   fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
   FD_TEST( f );
 
-  fd_acct_addr_t accs[ 3UL ];
-  memset( accs, 0, sizeof(accs) );
+  uchar prog_a[ 32UL ];
+  uchar pool  [ 32UL ];
+  uchar payer [ 32UL ];
+  test_key( prog_a, 41UL, 6U );
+  test_key( pool,   42UL, 6U );
+  test_key( payer,  43UL, 6U );
 
-  uchar txn_mem[ 512UL ] __attribute__((aligned(alignof(fd_txn_t))));
-  fd_txn_t * txn = test_txn_init( txn_mem, 2UL, 3UL );
-  txn->instr[ 0 ].program_id = 0U;
-  txn->instr[ 1 ].program_id = 2U;
+  uchar pfx1[ 1UL ] = { 0x07U };
+  fd_arbfilter_prog_ent_t ents[ 1UL ];
+  test_prog_ent( &ents[ 0 ], prog_a, 1U, pfx1 );
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, ents )==0 );
 
-  FD_TEST( fd_arbfilter_match( f, txn, NULL, (uchar const *)accs, 3UL )==0UL );
-}
+  uchar acct_tbl[ 1UL ][ 32UL ];
+  memcpy( acct_tbl[ 0 ], pool, 32UL );
+  FD_TEST( fd_arbfilter_acct_set( f, 1UL, (uchar const (*)[32UL])acct_tbl )==0 );
 
-/* test_collect 验证 fd_arbfilter_collect 的 key 收集：位掩码与
-   fd_arbfilter_match 完全一致，命中的 key 按判定顺序去重写进 hits，容量不
-   够时只截断 key 列表。 */
+  /* 交易账户表：payer、prog_a、pool。指令的 program_id 指向 prog_a（下标 1），
+     这样「程序命中但前缀不中」才有意义；pool 是热账户。 */
+  uchar accs[ 3UL ][ 32UL ];
+  memcpy( accs[ 0 ], payer,  32UL );
+  memcpy( accs[ 1 ], prog_a, 32UL );
+  memcpy( accs[ 2 ], pool,   32UL );
 
-static void
-test_collect( void * mem ) {
-  fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
-  FD_TEST( f );
+  uchar writable[ 3UL ] = { 1U, 1U, 1U };
+  uchar touched [ 3UL ] = { 1U, 1U, 1U };
+  uchar acquired[ 3UL ] = { 1U, 1U, 1U };
 
-  uchar prog_key[ 2UL ][ 32UL ];
-  uchar hot_key [ 2UL ][ 32UL ];
-  uchar pad_key [ 32UL ];
-  test_key( prog_key[ 0 ], 60UL, 91U );
-  test_key( prog_key[ 1 ], 61UL, 91U );
-  test_key( hot_key [ 0 ], 62UL, 91U );
-  test_key( hot_key [ 1 ], 63UL, 91U );
-  test_key( pad_key,       64UL, 91U );
+  fd_txn_instr_trace_t trace[ 1UL ];
+  fd_arbfilter_rule_t  rules[ 2UL ];
+  ulong                rule_cnt = 0UL;
+  uchar                keys[ 4UL ][ 32UL ];
+  ulong                key_cnt  = 0UL;
 
-  FD_TEST( fd_arbfilter_prog_set( f, 2UL, (uchar const (*)[32UL])prog_key, NULL )==0 );
-  FD_TEST( fd_arbfilter_acct_set( f, 2UL, (uchar const (*)[32UL])hot_key , NULL )==0 );
-
-  /* 账户列表：[0]=付款方 [1]=程序成员 [2][3]=热账户 [4]=与 [1] 重复的 key。 */
-  fd_acct_addr_t accs[ 5UL ];
-  memset( accs, 0, sizeof(accs) );
-  memcpy( accs[ 0 ].b, pad_key,       32UL );
-  memcpy( accs[ 1 ].b, prog_key[ 0 ], 32UL );
-  memcpy( accs[ 2 ].b, hot_key[ 0 ],  32UL );
-  memcpy( accs[ 3 ].b, hot_key[ 1 ],  32UL );
-  memcpy( accs[ 4 ].b, prog_key[ 0 ], 32UL );
-
-  uchar txn_mem[ 512UL ] __attribute__((aligned(alignof(fd_txn_t))));
-  fd_txn_t * txn = test_txn_init( txn_mem, 1UL, 5UL );
-
-  fd_arbfilter_hit_t hits[ 8UL ];
-  ulong              hit_cnt = 0UL;
-  memset( hits, 0xAA, sizeof(hits) );
-
-  /* 顶层指令调用付款方：R1 不成立，程序成员靠出现在静态账户列表里让 R2 成立，
-     短路因此放行；热账户表命中 2 个可提交账户。程序成员本身只算程序命中，不进
-     keys[]（keys[] 只放会被提交的账户）。 */
-  txn->instr[ 0 ].program_id = 0U;
-  ulong bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, 5UL,
-                                     NULL, NULL, NULL, 1, NULL, hits, &hit_cnt, NULL, NULL, NULL, 0UL, 8UL );
-  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
-  FD_TEST( bits==fd_arbfilter_match( f, txn, NULL, (uchar const *)accs, 5UL ) );
-  FD_TEST( hit_cnt==2UL );
-  FD_TEST( !memcmp( hits[ 0 ].key, hot_key[ 0 ],  32UL ) );
-  FD_TEST( !memcmp( hits[ 1 ].key, hot_key[ 1 ],  32UL ) );
-  FD_TEST( hits[ 2 ].key[ 0 ]==0xAA ); /* 有效条数之外不写 */
-
-  /* 顶层指令直调程序成员：R1 成立。提交判据不设限时程序账户也算「可提交」，
-     因此它进 keys[] 排在最前（真实执行里程序账户只读、不会被提交，永远进不了
-     keys[]，命中身份走 prog_tag）。 */
-  txn->instr[ 0 ].program_id = 1U;
-  hit_cnt = 0UL;
-  bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, 5UL,
-                               NULL, NULL, NULL, 1, NULL, hits, &hit_cnt, NULL, NULL, NULL, 0UL, 8UL );
-  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_DIRECT|FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
-  FD_TEST( hit_cnt==3UL );
-  FD_TEST( !memcmp( hits[ 0 ].key, prog_key[ 0 ], 32UL ) );
-  FD_TEST( !memcmp( hits[ 1 ].key, hot_key[ 0 ],  32UL ) );
-
-  /* 容量只有 2 条：key 列表截断，位掩码不受影响。 */
-  hit_cnt = 0UL;
-  bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, 5UL,
-                               NULL, NULL, NULL, 1, NULL, hits, &hit_cnt, NULL, NULL, NULL, 0UL, 2UL );
-  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_DIRECT|FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
-  FD_TEST( hit_cnt==2UL );
-
-  /* 不收集 key 时结果与 fd_arbfilter_match 相同。 */
-  FD_TEST( fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, 5UL,
-                                 NULL, NULL, NULL, 1, NULL, NULL, NULL, NULL, NULL, NULL, 0UL, 0UL )
-           ==fd_arbfilter_match( f, txn, NULL, (uchar const *)accs, 5UL ) );
-
-  /* 未命中：不写任何 key。 */
-  fd_acct_addr_t none[ 1UL ];
-  memset( none, 0, sizeof(none) );
-  txn->instr[ 0 ].program_id = 0U;
-  hit_cnt = 99UL;
-  FD_TEST( fd_arbfilter_collect( f, txn, NULL, (uchar const *)none, 1UL,
-                                 NULL, NULL, NULL, 1, NULL, hits, &hit_cnt, NULL, NULL, NULL, 0UL, 8UL )==0UL );
-  FD_TEST( hit_cnt==0UL );
-}
-
-/* test_collect_commit 验证收集只取「会被提交进 bank」的命中账户：只读命中、
-   可写但执行期没被改动、本笔没有 accdb 引用的命中都不进 hits，位掩码仍然
-   包含它们；交易失败（commit_ok==0）时 hits 为空而位掩码照常。 */
-
-static void
-test_collect_commit( void * mem ) {
-  fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
-  FD_TEST( f );
-
-  uchar prog_id[ 1UL ][ 32UL ];
-  uchar hot_key[ 5UL ][ 32UL ];
-  test_key( prog_id[ 0 ], 80UL, 93U );
-  for( ulong i=0UL; i<5UL; i++ ) test_key( hot_key[ i ], 81UL+i, 93U );
-  FD_TEST( fd_arbfilter_prog_set( f, 1UL, (uchar const (*)[32UL])prog_id, NULL )==0 );
-  FD_TEST( fd_arbfilter_acct_set( f, 5UL, (uchar const (*)[32UL])hot_key, NULL )==0 );
-
-  /* 账户列表：[0]=付款方（不在过滤器里）[1]=A [2]=B（只读）[3]=C（没被改动）
-     [4]=程序账户 [5]=D（本笔没有 accdb 引用）[6]=E。 */
-  fd_acct_addr_t accs[ 7UL ];
-  memset( accs, 0, sizeof(accs) );
-  memcpy( accs[ 1 ].b, hot_key[ 0 ], 32UL );
-  memcpy( accs[ 2 ].b, hot_key[ 1 ], 32UL );
-  memcpy( accs[ 3 ].b, hot_key[ 2 ], 32UL );
-  memcpy( accs[ 4 ].b, prog_id[ 0 ], 32UL );
-  memcpy( accs[ 5 ].b, hot_key[ 3 ], 32UL );
-  memcpy( accs[ 6 ].b, hot_key[ 4 ], 32UL );
-
-  uchar writable[ 7UL ] = { 1U, 1U, 0U, 1U, 0U, 1U, 1U };
-  uchar touched [ 7UL ] = { 1U, 1U, 1U, 0U, 0U, 1U, 1U };
-  uchar acquired[ 7UL ] = { 1U, 1U, 1U, 1U, 0U, 0U, 1U };
-
-  uchar txn_mem[ 512UL ] __attribute__((aligned(alignof(fd_txn_t))));
-  fd_txn_t * txn = test_txn_init( txn_mem, 1UL, 7UL );
-  txn->instr[ 0 ].program_id = 0U; /* 付款方不在程序表里，R1 不成立 */
-
-  fd_arbfilter_hit_t hits[ 8UL ];
-  ulong hit_cnt = 0UL;
-  ulong more    = 0UL;
-  ulong emitted = 0UL;
-
-  /* 只有 [1] 与 [6] 同时满足三个判据；R2 由程序账户 [4] 给出、R3 由热账户
-     给出，位掩码因此是完整的。 */
-  ulong bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, 7UL,
+  /* 1）程序命中但前缀不中，池账户可提交 → 落回热账户表并命中。 */
+  uchar d8[ 1UL ] = { 0x08U };
+  test_trace( &trace[ 0 ], 1UL, 1U, d8 );
+  ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, 3UL,
                                      writable, touched, acquired, 1,
-                                     &emitted, hits, &hit_cnt, &more, NULL, NULL, 0UL, 8UL );
-  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
-  FD_TEST( hit_cnt==2UL );
-  FD_TEST( !memcmp( hits[ 0 ].key, hot_key[ 0 ], 32UL ) );
-  FD_TEST( !memcmp( hits[ 1 ].key, hot_key[ 4 ], 32UL ) );
-  FD_TEST( more==0UL );
-  FD_TEST( emitted==( (1UL<<1)|(1UL<<6) ) );
+                                     trace, 1UL, 0,
+                                     rules, &rule_cnt, 2UL,
+                                     keys, NULL, &key_cnt, 4UL, NULL );
+  FD_TEST( bits==( FD_ARBFILTER_BIT_PFX_MISS|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
+  FD_TEST( rule_cnt==0UL );
 
-  /* 三个判据掩码都传 NULL 时提交集不设限：hits 等于热账户表的全部命中（含只读
-     的 [2] 与没有 accdb 引用的 [5]）。程序账户 [4] 只算程序命中，不进 keys[]。 */
-  hit_cnt = 0UL; more = 0UL; emitted = 0UL;
-  bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, 7UL,
-                               NULL, NULL, NULL, 1, &emitted, hits, &hit_cnt, &more, NULL, NULL, 0UL, 8UL );
-  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
-  FD_TEST( hit_cnt==5UL );
-  /* 索引 1,2,3,5,6 命中热账户表；索引 4 是程序账户，只算程序命中，不进 keys[]。 */
-  FD_TEST( emitted==( ( (1UL<<7)-2UL ) & ~(1UL<<4) ) );
+  /* 2）完全没碰关注程序（例如只有 system 程序给池子账户转 SOL）：程序表
+       未命中，账户表照样兜底。这是旧「程序过滤先行」短路留下的缺口。 */
+  uchar d0[ 1UL ] = { 0x00U };
+  test_trace( &trace[ 0 ], 0UL, 1U, d0 );
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, 3UL,
+                               writable, touched, acquired, 1,
+                               trace, 1UL, 0,
+                               rules, &rule_cnt, 2UL,
+                               keys, NULL, &key_cnt, 4UL, NULL );
+  FD_TEST( bits==FD_ARBFILTER_BIT_HOT_ACCOUNT );
+  FD_TEST( key_cnt==3UL ); /* 三个账户都可提交，全部带出 */
 
-  /* 交易失败：什么都提交不了。程序命中照常（它由账户列表决定），热账户一位也
-     不置——第三段只探测会提交的账户，失败交易没有这种账户。 */
-  hit_cnt = 0UL; more = 0UL; emitted = 0UL;
-  bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, 7UL,
+  /* 3）池账户在表里但不会被提交（没有被改动）：不命中。 */
+  touched[ 2 ] = 0U;
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, 3UL,
+                               writable, touched, acquired, 1,
+                               trace, 1UL, 0,
+                               rules, &rule_cnt, 2UL,
+                               keys, NULL, &key_cnt, 4UL, NULL );
+  FD_TEST( bits==0UL );
+  FD_TEST( key_cnt==0UL );
+
+  /* 4）交易失败（commit_ok=0）：没有任何账户会被提交，也不命中。 */
+  touched[ 2 ] = 1U;
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, 3UL,
                                writable, touched, acquired, 0,
-                               &emitted, hits, &hit_cnt, &more, NULL, NULL, 0UL, 8UL );
-  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_ACCOUNT );
-  FD_TEST( hit_cnt==0UL );
-  FD_TEST( more==0UL );
-  FD_TEST( emitted==0UL );
-
-  /* 只有 touched 不设限：被改动过的只读账户 [2] 仍然不进 hits，三个判据必
-     须同时成立。 */
-  uchar touched_all[ 7UL ] = { 1U, 1U, 1U, 1U, 1U, 1U, 1U };
-  hit_cnt = 0UL; more = 0UL; emitted = 0UL;
-  bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, 7UL,
-                               writable, touched_all, acquired, 1,
-                               &emitted, hits, &hit_cnt, &more, NULL, NULL, 0UL, 8UL );
-  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
-  FD_TEST( hit_cnt==3UL );
-  FD_TEST( emitted==( (1UL<<1)|(1UL<<3)|(1UL<<6) ) );
-  FD_TEST( !memcmp( hits[ 0 ].key, hot_key[ 0 ], 32UL ) );
-  FD_TEST( !memcmp( hits[ 1 ].key, hot_key[ 2 ], 32UL ) );
-  FD_TEST( !memcmp( hits[ 2 ].key, hot_key[ 4 ], 32UL ) );
+                               trace, 1UL, 0,
+                               rules, &rule_cnt, 2UL,
+                               keys, NULL, &key_cnt, 4UL, NULL );
+  FD_TEST( bits==0UL );
 }
 
-/* test_collect_tags 验证命中 key 上的 tag：R1 命中取程序表项的 tag，R3 命中取
-   热账户表项的 tag，两表都命中时取热账户表的 tag、它为 0 时退回程序表的 tag。
-   tag 不参与判定：同样的两张表不带 tag 安装时，位掩码与
-   fd_arbfilter_match 的返回值逐位相同，收集到的 tag 全为 0。 */
+/* test_collect_prog_bitmap 覆盖 program + 前缀命中后的账户收集：账户列表只看
+   规则位图，不做提交判据过滤。
+
+   一笔交易 6 个账户，被调用的关注程序在 accs[5]。指令有 4 个账户，按指令顺序
+   映射到交易账户表下标 {4, 3, 0, 5}：
+
+     规则 1（前缀 07）位图 bit1|bit3 → accs[3]、accs[5]
+     规则 2（前缀 08）位图 bit0|bit3 → accs[4]、accs[5]（与规则 1 重复）
+
+   期望：三条不同的 key，顺序按规则、再按位号；只读、未改动、没有 accdb 引用
+   的账户照样带出。 */
 
 static void
-test_collect_tags( void * mem ) {
+test_collect_prog_bitmap( void * mem ) {
   fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
   FD_TEST( f );
 
-  uchar prog_key[ 3UL ][ 32UL ];
-  uchar acct_key[ 3UL ][ 32UL ];
-  test_key( prog_key[ 0 ], 140UL, 131U ); /* 只在程序表里 */
-  test_key( prog_key[ 1 ], 141UL, 131U ); /* 两表都在，热账户表的 tag 为 0 */
-  test_key( prog_key[ 2 ], 142UL, 131U ); /* 两表都在，热账户表的 tag 非 0 */
-  test_key( acct_key[ 0 ], 143UL, 131U ); /* 只在热账户表里 */
-  memcpy( acct_key[ 1 ], prog_key[ 1 ], 32UL );
-  memcpy( acct_key[ 2 ], prog_key[ 2 ], 32UL );
+  uchar prog_a[ 32UL ];
+  test_key( prog_a, 51UL, 8U );
 
-  uchar prog_tags[ 3UL ] = { 7U, 21U, 30U };
-  uchar acct_tags[ 3UL ] = { 5U,  0U,  9U };
+  uchar pfx7[ 1UL ] = { 0x07U };
+  uchar pfx8[ 1UL ] = { 0x08U };
+  fd_arbfilter_prog_ent_t ents[ 1UL ];
+  test_prog_ent_bm( &ents[ 0 ], prog_a, 1U, pfx7, (1UL<<1)|(1UL<<3) );
+  ents[ 0 ].pfx_cnt            = 2U;
+  ents[ 0 ].pfx_len   [ 1 ]    = 1U;
+  ents[ 0 ].pfx_data  [ 1 ][0] = 0x08U;
+  ents[ 0 ].pfx_bitmap[ 1 ]    = (1UL<<0)|(1UL<<3);
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, ents )==0 );
 
-  /* 每个用例只放「付款方 + 一个关注 key」，位掩码只由被测规则决定。 */
-  uchar pad_key[ 32UL ];
-  test_key( pad_key, 144UL, 131U );
+  enum { ACC_CNT = 6UL };
+  uchar accs[ ACC_CNT ][ 32UL ];
+  for( ulong i=0UL; i<ACC_CNT; i++ ) test_key( accs[ i ], 60UL+i, 9U );
+  memcpy( accs[ 5 ], prog_a, 32UL );
 
-  fd_acct_addr_t accs[ 2UL ];
-  memset( accs, 0, sizeof(accs) );
-  memcpy( accs[ 0 ].b, pad_key, 32UL );
+  /* 全部不可提交：只读、未改动、没有 accdb 引用。位图选中的账户仍要带出。 */
+  uchar writable[ ACC_CNT ] = { 0U, 0U, 0U, 0U, 0U, 0U };
+  uchar touched [ ACC_CNT ] = { 0U, 0U, 0U, 0U, 0U, 0U };
+  uchar acquired[ ACC_CNT ] = { 0U, 0U, 0U, 0U, 0U, 0U };
 
-  uchar txn_mem[ 512UL ] __attribute__((aligned(alignof(fd_txn_t))));
-  fd_txn_t * txn = test_txn_init( txn_mem, 1UL, 2UL );
+  fd_txn_instr_trace_t trace[ 2UL ];
+  uchar map[ 4UL ] = { 4U, 3U, 0U, 5U };
+  test_trace      ( &trace[ 0 ], 5UL, 1U, pfx7 );
+  test_trace_accts( &trace[ 0 ], 4UL, map );
 
-  /* case_pid 是顶层指令的 program_id：1 表示账户 1 就是指令直调的程序（R1 成
-     立），0 表示指令调用的是付款方，R1 不成立。 */
-  uchar const * case_key [ 4UL ] = { prog_key[ 0 ], acct_key[ 0 ], prog_key[ 1 ], prog_key[ 2 ] };
-  uchar         case_pid [ 4UL ] = { 1U, 0U, 0U, 0U };
-  /* 第 2 个用例只有热账户命中、不涉及任何关注程序，程序表先行会短路，因此位掩
-     码与命中数都是 0：这是过滤逻辑的既定语义，不是缺陷。 */
-  ulong         case_bits[ 4UL ] = {
-    FD_ARBFILTER_BIT_PROG_DIRECT |FD_ARBFILTER_BIT_PROG_ACCOUNT,
-    0UL,
-    FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT,
-    FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT };
-  uchar         case_tag [ 4UL ] = { 7U, 0U, 21U, 9U };
-  ulong         case_hits[ 4UL ] = { 1UL, 0UL, 1UL, 1UL };
+  fd_arbfilter_rule_t rules[ 4UL ];
+  ulong               rule_cnt  = 0UL;
+  uchar               keys[ ACC_CNT ][ 32UL ];
+  uchar               key_rule[ ACC_CNT ];
+  ulong               key_cnt   = 0UL;
+  int                 keys_trunc = 0;
 
-  for( int pass=0; pass<2; pass++ ) {
-    /* pass 0 带 tag 安装，pass 1 不带 tag 安装。 */
-    FD_TEST( fd_arbfilter_prog_set( f, 3UL, (uchar const (*)[32UL])prog_key, pass ? NULL : prog_tags )==0 );
-    FD_TEST( fd_arbfilter_acct_set( f, 3UL, (uchar const (*)[32UL])acct_key, pass ? NULL : acct_tags )==0 );
+  ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
+                                     writable, touched, acquired, 1,
+                                     trace, 1UL, 0,
+                                     rules, &rule_cnt, 4UL,
+                                     keys, key_rule, &key_cnt, ACC_CNT, &keys_trunc );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+  FD_TEST( rule_cnt==1UL );
+  FD_TEST( key_cnt==2UL );
+  FD_TEST( keys_trunc==0 );
+  FD_TEST( !memcmp( keys[ 0 ], accs[ 3 ], 32UL ) );
+  FD_TEST( !memcmp( keys[ 1 ], accs[ 5 ], 32UL ) );
+  FD_TEST( key_rule[ 0 ]==0U && key_rule[ 1 ]==0U );   /* 都来自规则 0 */
 
-    for( ulong c=0UL; c<4UL; c++ ) {
-      memcpy( accs[ 1 ].b, case_key[ c ], 32UL );
-      txn->instr[ 0 ].program_id = case_pid[ c ];
+  /* 两条规则同时命中（同一笔交易里两条指令）：账户按并集去重，重复的 accs[5]
+     只出现一次，顺序是「规则 1 的位 1、位 3，再规则 2 的位 0」；归属按首次
+     选中它的规则记。 */
+  test_trace      ( &trace[ 1 ], 5UL, 1U, pfx8 );
+  test_trace_accts( &trace[ 1 ], 4UL, map );
+  rule_cnt = 0UL;
+  key_cnt  = 0UL;
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
+                               writable, touched, acquired, 1,
+                               trace, 2UL, 0,
+                               rules, &rule_cnt, 4UL,
+                               keys, key_rule, &key_cnt, ACC_CNT, &keys_trunc );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+  FD_TEST( rule_cnt==2UL );
+  FD_TEST( key_cnt==3UL );
+  FD_TEST( !memcmp( keys[ 0 ], accs[ 3 ], 32UL ) );
+  FD_TEST( !memcmp( keys[ 1 ], accs[ 5 ], 32UL ) );
+  FD_TEST( !memcmp( keys[ 2 ], accs[ 4 ], 32UL ) );
+  FD_TEST( key_rule[ 0 ]==0U );                        /* 规则 0（前缀 07） */
+  FD_TEST( key_rule[ 1 ]==0U );                        /* 两条规则都选它：保留首个 */
+  FD_TEST( key_rule[ 2 ]==1U );                        /* 规则 1（前缀 08） */
 
-      fd_arbfilter_hit_t hits[ 4UL ];
-      ulong              hit_cnt = 0UL;
-      memset( hits, 0xAA, sizeof(hits) );
+  /* 位图里的位超出该指令的账户数：该位被忽略，同时置诊断位（配置错要现形）。 */
+  ents[ 0 ].pfx_cnt      = 1U;
+  ents[ 0 ].pfx_bitmap[0] = (1UL<<0)|(1UL<<9);
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, ents )==0 );
+  rule_cnt = 0UL;
+  key_cnt  = 0UL;
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
+                               writable, touched, acquired, 1,
+                               trace, 1UL, 0,
+                               rules, &rule_cnt, 4UL,
+                               keys, NULL, &key_cnt, ACC_CNT, &keys_trunc );
+  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_PREFIX|FD_ARBFILTER_BIT_BM_OOR ) );
+  FD_TEST( key_cnt==1UL );
+  FD_TEST( !memcmp( keys[ 0 ], accs[ 4 ], 32UL ) );
 
-      ulong bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, 2UL,
-                                        NULL, NULL, NULL, 1, NULL, hits, &hit_cnt, NULL, NULL, NULL, 0UL, 4UL );
-      FD_TEST( bits==case_bits[ c ] );
-      FD_TEST( bits==fd_arbfilter_match( f, txn, NULL, (uchar const *)accs, 2UL ) );
-      FD_TEST( hit_cnt==case_hits[ c ] );
-      if( case_hits[ c ] ) {
-        FD_TEST( hits[ 0 ].tag==( pass ? 0U : case_tag[ c ] ) );
-        FD_TEST( hits[ 1 ].tag==0xAA ); /* 有效条数之外不写 */
-      }
-    }
-  }
+  /* 位图全 0：规则命中，但没有账户可发布（只用于统计的用法）。 */
+  ents[ 0 ].pfx_bitmap[ 0 ] = 0UL;
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, ents )==0 );
+  rule_cnt = 0UL;
+  key_cnt  = 0UL;
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
+                               writable, touched, acquired, 1,
+                               trace, 1UL, 0,
+                               rules, &rule_cnt, 4UL,
+                               keys, NULL, &key_cnt, ACC_CNT, &keys_trunc );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+  FD_TEST( key_cnt==0UL );
+
+  /* 只判定不收集（keys 为 NULL）与带收集的命中结论必须一致。 */
+  FD_TEST( fd_arbfilter_match( f, (uchar const *)accs, ACC_CNT, trace, 1UL )==FD_ARBFILTER_BIT_PROG_PREFIX );
 }
 
-/* test_collect_prog_tags 验证「命中的关注程序以 tag 形式随记录发布」：程序账户
-   永远只读、不会被提交，所以它的 key 不进 hits，命中身份只能由 prog_tag 表达。
-   R1 与 R2 命中都要记，且同一 tag 只出现一次；表项没设 tag 时不记。 */
+/* test_collect_rules_full 覆盖「命中的规则比记录装得下的多」（rules_cap 小于
+   命中规则数）：规则列表只留前几条，但账户一个都不能丢——它们照样进 keys、
+   归属标 NONE，并用 keys_trunc 把「归属不全」告诉读者。 */
 
 static void
-test_collect_prog_tags( void * mem ) {
+test_collect_rules_full( void * mem ) {
   fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
   FD_TEST( f );
 
-  uchar prog_key[ 3UL ][ 32UL ];
-  test_key( prog_key[ 0 ], 200UL, 141U );
-  test_key( prog_key[ 1 ], 201UL, 141U );
-  test_key( prog_key[ 2 ], 202UL, 141U );
+  uchar prog_a[ 32UL ];
+  test_key( prog_a, 71UL, 4U );
+  uchar pfx7[ 1UL ] = { 0x07U };
+  uchar pfx8[ 1UL ] = { 0x08U };
 
-  uchar pad_key[ 32UL ];
-  test_key( pad_key, 203UL, 141U );
+  /* 一个程序挂两条规则，两条都会命中；各选指令的第 0 个账户。 */
+  fd_arbfilter_prog_ent_t ent[ 1UL ];
+  test_prog_ent_bm( &ent[ 0 ], prog_a, 1U, pfx7, 1UL<<0 );
+  ent[ 0 ].pfx_cnt          = 2U;
+  ent[ 0 ].pfx_len[ 1 ]     = 1U;
+  ent[ 0 ].pfx_data[ 1 ][0] = 0x08U;
+  ent[ 0 ].pfx_bitmap[ 1 ]  = 1UL<<0;
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, ent )==0 );
 
-  uchar prog_tags[ 3UL ] = { 7U, 21U, 30U };
-  FD_TEST( fd_arbfilter_prog_set( f, 3UL, (uchar const (*)[32UL])prog_key, prog_tags )==0 );
+  enum { ACC_CNT = 4UL };
+  uchar accs[ ACC_CNT ][ 32UL ];
+  for( ulong i=0UL; i<ACC_CNT; i++ ) test_key( accs[ i ], 80UL+i, 4U );
+  memcpy( accs[ 2 ], prog_a, 32UL );                       /* 程序在 accs[2] */
 
-  /* 账户列表：[0]=付款方 [1]=被直调的程序 [2]=出现在账户表里的另一个程序。 */
-  fd_acct_addr_t accs[ 3UL ];
-  memset( accs, 0, sizeof(accs) );
-  memcpy( accs[ 0 ].b, pad_key,       32UL );
-  memcpy( accs[ 1 ].b, prog_key[ 0 ], 32UL );
-  memcpy( accs[ 2 ].b, prog_key[ 2 ], 32UL );
+  fd_txn_instr_trace_t trace[ 2UL ];
+  uchar map_a[ 1UL ] = { 0U };                             /* 指令账户 → accs[0] */
+  uchar map_b[ 1UL ] = { 1U };                             /* 指令账户 → accs[1] */
+  test_trace      ( &trace[ 0 ], 2UL, 1U, pfx7 );
+  test_trace_accts( &trace[ 0 ], 1UL, map_a );
+  test_trace      ( &trace[ 1 ], 2UL, 1U, pfx8 );
+  test_trace_accts( &trace[ 1 ], 1UL, map_b );
 
-  uchar txn_mem[ 512UL ] __attribute__((aligned(alignof(fd_txn_t))));
-  fd_txn_t * txn = test_txn_init( txn_mem, 1UL, 3UL );
+  fd_arbfilter_rule_t rules[ 1UL ];
+  ulong               rule_cnt   = 0UL;
+  uchar               keys[ ACC_CNT ][ 32UL ];
+  uchar               key_rule[ ACC_CNT ];
+  ulong               key_cnt    = 0UL;
+  int                 keys_trunc = 0;
 
-  /* 指令直调账户 1（tag 7）；账户 2 是另一个关注程序（tag 30）出现在账户表里。
-     两条规则同时命中，prog_tag 应依次是 {7,30}，去重且不重复。 */
-  txn->instr[ 0 ].program_id = 1U;
-
-  uchar prog_tag[ 8UL ];
-  ulong prog_tag_cnt = 0UL;
-  memset( prog_tag, 0xAA, sizeof(prog_tag) );
-
-  ulong bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, 3UL,
-                                     NULL, NULL, NULL, 1, NULL,
-                                     NULL, NULL, NULL,
-                                     prog_tag, &prog_tag_cnt, 8UL, 0UL );
-  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_DIRECT|FD_ARBFILTER_BIT_PROG_ACCOUNT ) );
-  FD_TEST( prog_tag_cnt==2UL );
-  FD_TEST( prog_tag[ 0 ]==7U );
-  FD_TEST( prog_tag[ 1 ]==30U );
-  FD_TEST( prog_tag[ 2 ]==0xAA ); /* 有效条数之外不写 */
-
-  /* 程序表不带 tag 安装：命中仍然成立，但 prog_tag 列表为空。 */
-  FD_TEST( fd_arbfilter_prog_set( f, 3UL, (uchar const (*)[32UL])prog_key, NULL )==0 );
-  prog_tag_cnt = 99UL;
-  bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, 3UL,
-                               NULL, NULL, NULL, 1, NULL,
-                               NULL, NULL, NULL,
-                               prog_tag, &prog_tag_cnt, 8UL, 0UL );
-  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_DIRECT|FD_ARBFILTER_BIT_PROG_ACCOUNT ) );
-  FD_TEST( prog_tag_cnt==0UL );
+  ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
+                                     NULL, NULL, NULL, 1,
+                                     trace, 2UL, 0,
+                                     rules, &rule_cnt, 1UL,
+                                     keys, key_rule, &key_cnt, ACC_CNT, &keys_trunc );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+  FD_TEST( rule_cnt==1UL );      /* 只装得下一条规则 */
+  FD_TEST( key_cnt==2UL );       /* 两个账户都在：规则装不下不等于账户可以丢 */
+  FD_TEST( keys_trunc==1 );      /* 归属不全，必须让读者看见 */
+  FD_TEST( !memcmp( keys[ 0 ], accs[ 0 ], 32UL ) );
+  FD_TEST( !memcmp( keys[ 1 ], accs[ 1 ], 32UL ) );
+  FD_TEST( key_rule[ 0 ]==0U );
+  FD_TEST( key_rule[ 1 ]==FD_ARBFILTER_KEY_RULE_NONE );    /* 规则 1 没记下来 */
 }
 
-/* test_collect_parts 验证分片收集：可提交命中超过 hits_cap 时 *more 置 1、
-   已发布的索引记进 emitted；用同一份 emitted 再调一次拿到下一片，两片合起
-   来覆盖全部可提交命中且不重复。 */
+/* test_collect_acc_keys 覆盖热账户表路径的账户收集：命中后带出这笔交易所有会
+   被提交的账户，账户列表不按过滤器过滤，只按提交判据过滤（与提交阶段写进账户
+   库的那一批逐条对应）。程序表为空，判定直接进第二段。 */
 
 static void
-test_collect_parts( void * mem ) {
+test_collect_acc_keys( void * mem ) {
   fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
   FD_TEST( f );
 
-  /* 10 个可提交热账户命中，一条记录只装得下 8 个：按 8+2 分两片发布。 */
-  enum { HOT_CNT = 10UL };
+  enum { ACC_CNT = 6UL };
+  uchar accs[ ACC_CNT ][ 32UL ];
+  for( ulong i=0UL; i<ACC_CNT; i++ ) test_key( accs[ i ], 60UL+i, 9U );
 
-  uchar hot_key[ HOT_CNT ][ 32UL ];
-  for( ulong i=0UL; i<HOT_CNT; i++ ) test_key( hot_key[ i ], 100UL+i, 113U );
-  FD_TEST( fd_arbfilter_acct_set( f, HOT_CNT, (uchar const (*)[32UL])hot_key, NULL )==0 );
+  /* 热账户是 accs[3]。 */
+  uchar hot[ 1UL ][ 32UL ];
+  memcpy( hot[ 0 ], accs[ 3 ], 32UL );
+  FD_TEST( fd_arbfilter_acct_set( f, 1UL, (uchar const (*)[32UL])hot )==0 );
 
-  /* 过滤逻辑先查程序表、没命中就短路，所以这里必须放一个关注程序账户，否则
-     热账户一条也不会被探测。程序账户放在索引 1，占一个只读槽位。 */
-  uchar prog_id[ 1UL ][ 32UL ];
-  test_key( prog_id[ 0 ], 111UL, 113U );
-  FD_TEST( fd_arbfilter_prog_set( f, 1UL, (uchar const (*)[32UL])prog_id, NULL )==0 );
+  /* 提交判据的四种反例：只读、可写但没被改动、没有 accdb 引用、以及正常。 */
+  uchar writable[ ACC_CNT ] = { 1U, 0U, 1U, 1U, 1U, 0U };
+  uchar touched [ ACC_CNT ] = { 1U, 0U  , 1U, 1U, 0U, 1U };
+  uchar acquired[ ACC_CNT ] = { 1U, 0U  , 1U, 1U, 1U, 1U };
+  /* 会被提交的是 accs[0]、accs[2]、accs[3]（热账户本身）。 */
 
-  fd_acct_addr_t accs[ HOT_CNT+2UL ];
-  memset( accs, 0, sizeof(accs) );
-  memcpy( accs[ 1 ].b, prog_id[ 0 ], 32UL );
-  for( ulong i=0UL; i<HOT_CNT; i++ ) memcpy( accs[ i+2UL ].b, hot_key[ i ], 32UL );
+  fd_arbfilter_rule_t rules[ 4UL ];
+  ulong               rule_cnt  = 0UL;
+  uchar               keys[ ACC_CNT ][ 32UL ];
+  uchar               key_rule[ ACC_CNT ];
+  ulong               key_cnt   = 0UL;
+  int                 keys_trunc = 0;
 
-  uchar all_set[ HOT_CNT+2UL ];
-  memset( all_set, 1, sizeof(all_set) );
+  ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
+                                     writable, touched, acquired, 1,
+                                     NULL, 0UL, 0,
+                                     rules, &rule_cnt, 4UL,
+                                     keys, key_rule, &key_cnt, ACC_CNT, &keys_trunc );
+  FD_TEST( bits==FD_ARBFILTER_BIT_HOT_ACCOUNT );
+  FD_TEST( rule_cnt==0UL );
+  FD_TEST( key_cnt==3UL );
+  FD_TEST( !memcmp( keys[ 0 ], accs[ 0 ], 32UL ) );
+  FD_TEST( !memcmp( keys[ 1 ], accs[ 2 ], 32UL ) );
+  FD_TEST( !memcmp( keys[ 2 ], accs[ 3 ], 32UL ) );
+  /* 热账户表路径没有规则：每个账户的归属都是 NONE（而不是 0，0 是合法规则）。 */
+  for( ulong i=0UL; i<key_cnt; i++ ) FD_TEST( key_rule[ i ]==FD_ARBFILTER_KEY_RULE_NONE );
 
-  uchar txn_mem[ 512UL ] __attribute__((aligned(alignof(fd_txn_t))));
-  fd_txn_t * txn = test_txn_init( txn_mem, 1UL, HOT_CNT+2UL );
-  txn->instr[ 0 ].program_id = 0U; /* 付款方不在程序表里；程序账户靠 R2 命中 */
+  /* 容量不足时截断：只带 1 个（发布侧据此置 TRUNCATED 位）。 */
+  key_cnt    = 0UL;
+  keys_trunc = 0;
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
+                               writable, touched, acquired, 1,
+                               NULL, 0UL, 0,
+                               rules, &rule_cnt, 4UL,
+                               keys, NULL, &key_cnt, 1UL, &keys_trunc );
+  FD_TEST( bits==FD_ARBFILTER_BIT_HOT_ACCOUNT );
+  FD_TEST( key_cnt==1UL );
+  FD_TEST( keys_trunc==1 );
+  FD_TEST( !memcmp( keys[ 0 ], accs[ 0 ], 32UL ) );
 
-  fd_arbfilter_hit_t hits[ FD_ARBNOTIFY_KEY_MAX ];
-  ulong hit_cnt = 0UL;
-  ulong more    = 0UL;
-  ulong emitted = 0UL;
-
-  /* 第一片：收满 FD_ARBNOTIFY_KEY_MAX 条，more 置 1。 */
-  ulong bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, HOT_CNT+2UL,
-                                     all_set, all_set, all_set, 1,
-                                     &emitted, hits, &hit_cnt, &more, NULL, NULL, 0UL, FD_ARBNOTIFY_KEY_MAX );
-  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
-  FD_TEST( hit_cnt==FD_ARBNOTIFY_KEY_MAX );
-  FD_TEST( more==1UL );
-  /* 热账户从索引 2 开始，第一片收的是索引 2..9（程序账户在索引 1，不算热账户）。 */
-  FD_TEST( emitted==( ( (1UL<<(FD_ARBNOTIFY_KEY_MAX+2UL))-1UL ) & ~3UL ) );
-
-  ulong seen = 0UL; /* 第 k 位表示 hot_key[k] 已经出现在某一片里 */
-  for( ulong i=0UL; i<hit_cnt; i++ ) {
-    ulong k = test_key_find( (uchar const (*)[32UL])hot_key, HOT_CNT, hits[ i ].key );
-    FD_TEST( k!=ULONG_MAX );
-    FD_TEST( !( seen & (1UL<<k) ) );
-    seen |= 1UL<<k;
-  }
-  FD_TEST( seen==( (1UL<<FD_ARBNOTIFY_KEY_MAX)-1UL ) ); /* hot_key[0..7] */
-
-  /* 第二片：带上第一片的 emitted，只剩后 2 个可提交命中。 */
-  hit_cnt = 0UL;
-  more    = 0UL;
-  bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, HOT_CNT+2UL,
-                               all_set, all_set, all_set, 1,
-                               &emitted, hits, &hit_cnt, &more, NULL, NULL, 0UL, FD_ARBNOTIFY_KEY_MAX );
-  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
-  FD_TEST( hit_cnt==HOT_CNT-FD_ARBNOTIFY_KEY_MAX );
-  FD_TEST( more==0UL );
-  FD_TEST( emitted==( ( (1UL<<(HOT_CNT+2UL))-1UL )&~3UL ) ); /* 索引 2..11 */
-
-  for( ulong i=0UL; i<hit_cnt; i++ ) {
-    ulong k = test_key_find( (uchar const (*)[32UL])hot_key, HOT_CNT, hits[ i ].key );
-    FD_TEST( k!=ULONG_MAX );
-    FD_TEST( !( seen & (1UL<<k) ) );
-    seen |= 1UL<<k;
-  }
-  FD_TEST( seen==( (1UL<<HOT_CNT)-1UL ) ); /* 两片合起来覆盖全部热账户 */
-
-  /* 第三片：没有剩余命中，more 保持 0。 */
-  hit_cnt = 0UL;
-  more    = 0UL;
-  bits = fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, HOT_CNT+2UL,
-                               all_set, all_set, all_set, 1,
-                               &emitted, hits, &hit_cnt, &more, NULL, NULL, 0UL, FD_ARBNOTIFY_KEY_MAX );
-  /* 第三片：热账户都已发布，但位掩码描述的是「这笔交易命中了哪些规则」，与分片
-     进度无关，因此仍是程序 + 热账户两位。 */
-  FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_ACCOUNT|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
-  FD_TEST( hit_cnt==0UL );
-  FD_TEST( more==0UL );
+  /* 交易失败：没有任何账户会被提交，热账户表也不命中。 */
+  key_cnt    = 0UL;
+  keys_trunc = 0;
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
+                               writable, touched, acquired, 0,
+                               NULL, 0UL, 0,
+                               rules, &rule_cnt, 4UL,
+                               keys, NULL, &key_cnt, ACC_CNT, &keys_trunc );
+  FD_TEST( bits==0UL );
+  FD_TEST( key_cnt==0UL );
 }
 
-/* test_notify_fill 验证通知记录的字段落位与截断：part/more 与 key_cnt 按入
-   参落位，key_cnt 与实际写入的条数一致，tag 逐条随 key 抄进 tags[]，未用
-   到的 key 槽与 tag 槽、填充字节与缺省签名都是确定的 0。 */
+/* test_collect_many_accounts 覆盖「位图选中的账户数超过收集缓冲的容量」。
+
+   账户数上限是 MAX_TX_ACCOUNT_LOCKS（当前 64）；V1 交易的字节上限 4096 且取消了
+   地址查找表，账户数会朝这个上限甚至更高处走。这里让一条指令的位图选中全部 64
+   个账户，钉住四件事：账户列表停在容量、keys_trunc 置 1、记录上出现 TRUNCATED
+   位、刚好装满时不算截断；另外用一个越界的 acc_cnt 确认扫描停在
+   FD_ARBFILTER_ACC_MAX，不会顺着坏计数读越界内存。 */
+
+static void
+test_collect_many_accounts( void * mem ) {
+  fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
+  FD_TEST( f );
+
+  enum { ACC_CNT = MAX_TX_ACCOUNT_LOCKS };
+  static uchar accs[ ACC_CNT ][ 32UL ];
+  for( ulong i=0UL; i<ACC_CNT; i++ ) test_key( accs[ i ], 700UL+i, 31U );
+
+  uchar prog[ 32UL ];
+  test_key( prog, 800UL, 31U );
+  memcpy( accs[ 1 ], prog, 32UL ); /* 被调用的关注程序 */
+
+  uchar pfx7[ 1UL ] = { 0x07U };
+  fd_arbfilter_prog_ent_t ent[ 1UL ];
+  test_prog_ent_bm( &ent[ 0 ], prog, 1U, pfx7, ~0UL ); /* 位图选中全部 64 个 */
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, ent )==0 );
+
+  /* 指令的 64 个账户按顺序映射到交易账户表：第 i 个 → 下标 i。 */
+  static uchar map[ FD_TXN_INSTR_TRACE_ACCT_MAX ];
+  for( ulong i=0UL; i<FD_TXN_INSTR_TRACE_ACCT_MAX; i++ ) map[ i ] = (uchar)i;
+
+  fd_txn_instr_trace_t trace[ 1UL ];
+  test_trace      ( &trace[ 0 ], 1UL, 1U, pfx7 );
+  test_trace_accts( &trace[ 0 ], FD_TXN_INSTR_TRACE_ACCT_MAX, map );
+
+  fd_arbfilter_rule_t rules[ 1UL ];
+  ulong               rule_cnt   = 0UL;
+  uchar               keys[ FD_ARBNOTIFY_KEY_MAX ][ 32UL ];
+  ulong               key_cnt    = 0UL;
+  int                 keys_trunc = 0;
+
+  /* 1）收集缓冲比选中的账户窄：只装下 32 个，其余按截断丢弃。 */
+  ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
+                                     NULL, NULL, NULL, 1,
+                                     trace, 1UL, 0,
+                                     rules, &rule_cnt, 1UL,
+                                     keys, NULL, &key_cnt, 32UL,
+                                     &keys_trunc );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+  FD_TEST( key_cnt==32UL );
+  FD_TEST( keys_trunc==1 );
+  FD_TEST( !memcmp( keys[ key_cnt-1UL ], accs[ 31UL ], 32UL ) );
+
+  /* 截断在记录上体现为 TRUNCATED 位。 */
+  uchar sig[ 64UL ];
+  memset( sig, 0, sizeof(sig) );
+  fd_arbnotify_t rec;
+  fd_arbnotify_fill( &rec, 1UL, 1UL, 1UL, 1U, 1U, (ushort)bits, sig,
+                     (uchar const *)keys, NULL, key_cnt,
+                     rules, rule_cnt, keys_trunc );
+  FD_TEST( rec.flags&FD_ARBNOTIFY_FLAG_TRUNCATED );
+
+  /* 2）缓冲刚好装满记录宽度：不算截断（否则读者会把「刚好装满」误当成丢了账户）。 */
+  key_cnt    = 0UL;
+  keys_trunc = 0;
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
+                               NULL, NULL, NULL, 1,
+                               trace, 1UL, 0,
+                               rules, &rule_cnt, 1UL,
+                               keys, NULL, &key_cnt, FD_ARBNOTIFY_KEY_MAX,
+                               &keys_trunc );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+  FD_TEST( key_cnt==ACC_CNT );
+  FD_TEST( keys_trunc==0 );
+
+  /* 3）越界的 acc_cnt（两侧布局不同步时会读到这种坏值）：扫描停在
+     FD_ARBFILTER_ACC_MAX，结论仍然有界。 */
+  key_cnt    = 0UL;
+  keys_trunc = 0;
+  bits = fd_arbfilter_collect( f, (uchar const *)accs, FD_ARBFILTER_ACC_MAX+64UL,
+                               NULL, NULL, NULL, 1,
+                               trace, 1UL, 0,
+                               rules, &rule_cnt, 1UL,
+                               keys, NULL, &key_cnt, 32UL,
+                               &keys_trunc );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+  /* 超过 FD_ARBFILTER_ACC_MAX 的账户下标被当作越界跳过，剩下的仍按位图收。 */
+  ulong expect_keys = FD_ARBFILTER_ACC_MAX<32UL ? (ulong)FD_ARBFILTER_ACC_MAX : 32UL;
+  FD_TEST( key_cnt==expect_keys );
+  FD_TEST( keys_trunc==( FD_ARBFILTER_ACC_MAX<32UL ? 0 : 1 ) );
+}
+
+/* test_notify_fill 验证命中记录：字段落位、尾部清零、截断位置位。 */
 
 static void
 test_notify_fill( void ) {
-  /* 尺寸直接决定 dcache 的槽大小，必须由静态断言钉住；这里再断一次，让运行
-     时也看得见。 */
-  FD_TEST( sizeof(fd_arbnotify_t)==376UL );
-  FD_TEST( sizeof(fd_arbnotify_t)%8UL==0UL );
-  /* dcache 的槽按 128 字节对齐：加上 index_in_slot 后记录是 376 字节，仍落在
-     384 字节的槽里，环占用的内存不变。 */
-  FD_TEST( ( ( sizeof(fd_arbnotify_t)+127UL )/128UL )*128UL==384UL );
+  FD_TEST( sizeof(fd_arbnotify_t)==2544UL );
+  FD_TEST( offsetof( fd_arbnotify_t, sig  )== 36UL );
+  FD_TEST( offsetof( fd_arbnotify_t, keys    )== 100UL );
+  FD_TEST( offsetof( fd_arbnotify_t, key_rule)==2148UL );
+  FD_TEST( offsetof( fd_arbnotify_t, rules   )==2212UL );
 
-  fd_arbfilter_hit_t hits[ FD_ARBNOTIFY_KEY_MAX+2UL ];
-  for( ulong i=0UL; i<FD_ARBNOTIFY_KEY_MAX+2UL; i++ ) {
-    test_key( hits[ i ].key, 70UL+i, 97U );
-    hits[ i ].tag = (uchar)( 20UL*i+3UL );
+  uchar keys[ FD_ARBNOTIFY_KEY_MAX+2UL ][ 32UL ];
+  for( ulong i=0UL; i<FD_ARBNOTIFY_KEY_MAX+2UL; i++ ) test_key( keys[ i ], 200UL+i, 13U );
+
+  fd_arbfilter_rule_t rules[ FD_ARBNOTIFY_RULE_MAX+2UL ];
+  memset( rules, 0, sizeof(rules) );
+  for( ulong i=0UL; i<FD_ARBNOTIFY_RULE_MAX+2UL; i++ ) {
+    test_key( rules[ i ].program, 300UL+i, 13U );
+    rules[ i ].pfx_len = (uchar)( (i&7UL)+1UL );
+    for( ulong b=0UL; b<(ulong)rules[ i ].pfx_len; b++ ) rules[ i ].pfx[ b ] = (uchar)( i+b );
   }
 
   uchar sig[ 64UL ];
-  for( ulong i=0UL; i<64UL; i++ ) sig[ i ] = (uchar)i;
+  for( ulong i=0UL; i<64UL; i++ ) sig[ i ] = (uchar)( 0xa0U+i );
 
-  fd_arbnotify_t rec[1];
-  memset( rec, 0xFF, sizeof(fd_arbnotify_t) );
+  uchar rec_mem[ sizeof(fd_arbnotify_t) ] __attribute__((aligned(alignof(fd_arbnotify_t))));
+  uchar key_rule[ 3UL ] = { 0U, 1U, FD_ARBFILTER_KEY_RULE_NONE };
+  fd_arbnotify_t * rec = fd_arbnotify_fill(
+      (fd_arbnotify_t *)rec_mem,
+      42UL, 7UL, 3UL, 5U, 99U,
+      (ushort)( FD_ARBFILTER_BIT_PROG_PREFIX|FD_ARBFILTER_BIT_PFX_MISS ),
+      sig,
+      (uchar const *)keys, key_rule, 3UL,
+      rules, 2UL, 0 );
 
-  fd_arbnotify_t * ret = fd_arbnotify_fill( rec, 12345UL, 7UL, 4242UL, (ushort)3U, 0U, (ushort)0x6U, sig, hits, 3UL, NULL, 0UL, 2U, 1U );
-  FD_TEST( ret==rec );
-  FD_TEST( rec->slot==12345UL );
-  FD_TEST( rec->bank_seq==7UL );
-  FD_TEST( rec->accdb_fork_id==3U );
-  FD_TEST( rec->accdb_generation==0U );
-  FD_TEST( rec->matched==0x6U );
-  FD_TEST( rec->key_cnt==3UL );
-  FD_TEST( rec->part==2U );
-  FD_TEST( rec->more==1U );
+  FD_TEST( rec==(fd_arbnotify_t *)rec_mem );
+  FD_TEST( rec->slot==42UL && rec->bank_seq==7UL && rec->order_key==3UL );
+  FD_TEST( rec->accdb_fork_id==5U && rec->accdb_generation==99U );
+  FD_TEST( rec->matched==( FD_ARBFILTER_BIT_PROG_PREFIX|FD_ARBFILTER_BIT_PFX_MISS ) );
+  FD_TEST( rec->key_cnt==3U );
+  FD_TEST( rec->rule_cnt==2U );
+  FD_TEST( rec->flags==0U );
   FD_TEST( !memcmp( rec->sig, sig, 64UL ) );
-  for( ulong i=0UL; i<3UL; i++ ) {
-    FD_TEST( !memcmp( rec->keys[ i ], hits[ i ].key, 32UL ) );
-    FD_TEST( rec->tags[ i ]==hits[ i ].tag );
-  }
+  for( ulong i=0UL; i<3UL; i++ ) FD_TEST( !memcmp( rec->keys[ i ], keys[ i ], 32UL ) );
+  /* keys[i] 的归属原样落位；尾部槽统一写 NONE 而不是 0（0 是合法规则下标）。 */
+  FD_TEST( rec->key_rule[ 0 ]==0U && rec->key_rule[ 1 ]==1U );
+  FD_TEST( rec->key_rule[ 2 ]==FD_ARBFILTER_KEY_RULE_NONE );
+  for( ulong i=3UL; i<FD_ARBNOTIFY_KEY_MAX; i++ )
+    FD_TEST( rec->key_rule[ i ]==FD_ARBFILTER_KEY_RULE_NONE );
+  FD_TEST( !memcmp( rec->rules[ 0 ].program, rules[ 0 ].program, 32UL ) );
+  FD_TEST( rec->rules[ 1 ].pfx_len==rules[ 1 ].pfx_len );
 
-  /* fill 先清零整条记录：容量之外的 key 槽、tag 槽与填充字节都是 0。 */
+  /* 尾部未用到的 key 槽与规则槽必须是 0：读者按 key_cnt/rule_cnt 截断，
+     但记录在环上会被整体拷贝，残留字节没有任何意义却会误导人工排查。 */
   for( ulong i=3UL; i<FD_ARBNOTIFY_KEY_MAX; i++ ) {
-    for( ulong j=0UL; j<32UL; j++ ) FD_TEST( !rec->keys[ i ][ j ] );
-    FD_TEST( !rec->tags[ i ] );
+    for( ulong b=0UL; b<32UL; b++ ) FD_TEST( rec->keys[ i ][ b ]==0U );
   }
-  FD_TEST( !rec->_pad );
-
-  /* 超过上限只写满 FD_ARBNOTIFY_KEY_MAX 条，key_cnt 报上限。 */
-  ret = fd_arbnotify_fill( rec, 1UL, 2UL, 9UL, (ushort)0U, 0U, (ushort)0x2U, NULL, hits, FD_ARBNOTIFY_KEY_MAX+2UL, NULL, 0UL, 0U, 0U );
-  FD_TEST( ret->key_cnt==FD_ARBNOTIFY_KEY_MAX );
-  for( ulong i=0UL; i<FD_ARBNOTIFY_KEY_MAX; i++ ) {
-    FD_TEST( !memcmp( rec->keys[ i ], hits[ i ].key, 32UL ) );
-    FD_TEST( rec->tags[ i ]==hits[ i ].tag );
+  for( ulong i=2UL; i<FD_ARBNOTIFY_RULE_MAX; i++ ) {
+    FD_TEST( rec->rules[ i ].pfx_len==0U );
+    FD_TEST( rec->rules[ i ].program[ 0 ]==0U );
   }
 
+  /* 超过容量：截断并置位，不拆分、不丢字段。 */
+  rec = fd_arbnotify_fill( rec,
+                           1UL, 1UL, 1UL, 1U, 1U, 0U,
+                           NULL,
+                           (uchar const *)keys, NULL, FD_ARBNOTIFY_KEY_MAX+2UL,
+                           rules, FD_ARBNOTIFY_RULE_MAX+2UL, 0 );
+  FD_TEST( rec->key_cnt==FD_ARBNOTIFY_KEY_MAX );
+  FD_TEST( rec->rule_cnt==FD_ARBNOTIFY_RULE_MAX );
+  FD_TEST( rec->flags&FD_ARBNOTIFY_FLAG_TRUNCATED );
   /* sig 为 NULL 时签名区写全 0。 */
-  for( ulong i=0UL; i<64UL; i++ ) FD_TEST( !rec->sig[ i ] );
+  for( ulong i=0UL; i<64UL; i++ ) FD_TEST( rec->sig[ i ]==0U );
+
+  /* keys / rules 为 NULL 时按空列表处理。 */
+  rec = fd_arbnotify_fill( rec, 0UL, 0UL, 0UL, 0U, 0U, 0U, NULL, NULL, NULL, 5UL, NULL, 5UL, 0 );
+  FD_TEST( rec->key_cnt==0U && rec->rule_cnt==0U );
+  FD_TEST( rec->flags==0U );
 }
 
-
-/* test_probe_bound 钉住热路径代价：把两张表都装到可配置条目上限（装载率
-   0.5），断言未命中查询的探测次数仍是个位数量级，而不是扫完整张表。
-
-   未命中是热路径上的常见情形，所以这条上界不是优化目标而是正确性要求：
-   一旦有人把条目上限抬到接近槽数，探测次数会退化成 O(槽数)，这里会失败。 */
+/* test_probe_bound 钉住「未命中查询的探测格数有界」：装载率 0.5 时线性探测
+   的期望探测次数约 2.5 格，最坏情况下也会被空槽截断。界取宽一些（32 格），
+   只防回归到「扫完整张表」。 */
 
 static void
 test_probe_bound( void * mem ) {
@@ -838,97 +995,79 @@ test_probe_bound( void * mem ) {
   FD_TEST( f );
 
   uchar keys[ FD_ARBFILTER_ACCT_ENTRY_MAX ][ 32UL ];
-  for( ulong i=0UL; i<FD_ARBFILTER_ACCT_ENTRY_MAX; i++ ) test_key( keys[ i ], i, 71U );
-  FD_TEST( fd_arbfilter_acct_set( f, FD_ARBFILTER_ACCT_ENTRY_MAX, (uchar const (*)[32UL])keys, NULL )==0 );
+  for( ulong i=0UL; i<FD_ARBFILTER_ACCT_ENTRY_MAX; i++ ) test_key( keys[ i ], i, 17U );
+  FD_TEST( fd_arbfilter_acct_set( f, FD_ARBFILTER_ACCT_ENTRY_MAX, (uchar const (*)[32UL])keys )==0 );
 
-  uchar prog_ids[ FD_ARBFILTER_PROG_ENTRY_MAX ][ 32UL ];
-  for( ulong i=0UL; i<FD_ARBFILTER_PROG_ENTRY_MAX; i++ ) test_key( prog_ids[ i ], i, 73U );
-  FD_TEST( fd_arbfilter_prog_set( f, FD_ARBFILTER_PROG_ENTRY_MAX, (uchar const (*)[32UL])prog_ids, NULL )==0 );
-
-  /* 热账户表：装载率 0.5。这组 key 实测未命中最多 3 次探测、平均 1.6 次，
-     这里把上界定在 8 / 3（扫完整张表需要 2048 次），留出换哈希函数或换
-     key 集合的余量，同时任何装载率回退都会立刻触发失败。 */
-  ulong max_probes = 0UL;
-  ulong tot_probes = 0UL;
-  ulong miss_cnt   = 0UL;
-  uchar absent[ 32UL ];
+  ulong mask   = f->acct_mask;
+  ulong worst  = 0UL;
+  ulong total  = 0UL;
   for( ulong i=0UL; i<4096UL; i++ ) {
-    test_key( absent, FD_ARBFILTER_ACCT_ENTRY_MAX+i, 71U );
+    uchar key[ 32UL ];
+    test_key( key, 100000UL+i, 17U );
     ulong probes = 0UL;
-    FD_TEST( arbfilter_tbl_find( f->acct, f->acct_mask, absent, &probes )==ULONG_MAX );
-    max_probes = fd_ulong_max( max_probes, probes );
-    tot_probes += probes;
-    miss_cnt++;
+    FD_TEST( arbfilter_acct_find( f->acct, mask, key, &probes )==ULONG_MAX );
+    if( probes>worst ) worst = probes;
+    total += probes;
   }
-  FD_TEST( max_probes<=8UL );
-  FD_TEST( tot_probes<=miss_cnt*3UL );
+  FD_TEST( worst<=32UL );
+  FD_TEST( total<=4096UL*8UL ); /* 平均远低于 8 格 */
 
-  /* 程序表：128 槽 / 64 条目，同样是 0.5；实测未命中最多 6 次探测。 */
-  ulong max_prog_probes = 0UL;
-  for( ulong i=0UL; i<4096UL; i++ ) {
-    test_key( absent, FD_ARBFILTER_PROG_ENTRY_MAX+i, 73U );
-    ulong probes = 0UL;
-    FD_TEST( arbfilter_tbl_find( f->prog, f->prog_mask, absent, &probes )==ULONG_MAX );
-    max_prog_probes = fd_ulong_max( max_prog_probes, probes );
-  }
-  FD_TEST( max_prog_probes<=8UL );
-
-  /* 命中查询只会更便宜：同一批 key 的命中探测次数不超过未命中的上界。 */
-  ulong max_hit_probes = 0UL;
-  for( ulong i=0UL; i<FD_ARBFILTER_ACCT_ENTRY_MAX; i++ ) {
-    ulong probes = 0UL;
-    FD_TEST( arbfilter_tbl_find( f->acct, f->acct_mask, keys[ i ], &probes )!=ULONG_MAX );
-    max_hit_probes = fd_ulong_max( max_hit_probes, probes );
-  }
-  FD_TEST( max_hit_probes<=8UL );
+  /* 装载率上限是探测有界的唯一依据，不能放宽。 */
+  FD_TEST( FD_ARBFILTER_ACCT_ENTRY_MAX*2UL<=FD_ARBFILTER_ACCT_SLOT_MAX );
+  FD_TEST( FD_ARBFILTER_PROG_ENTRY_MAX*2UL<=FD_ARBFILTER_PROG_SLOT_MAX );
 }
 
-/* test_stuck_writer 模拟一个卡在写入中的写方（序号为奇数）：读方必须在有限
-   次重试后用尽预算按未命中返回，既不能接受半写的表，也不能无界自旋。 */
+/* test_stuck_writer 模拟「写方持有写权限时崩溃」：序号停在奇数，读方按
+   未命中返回，不会无限自旋。 */
 
 static void
 test_stuck_writer( void * mem ) {
   fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
   FD_TEST( f );
 
-  uchar prog_ids[ 1UL ][ 32UL ];
-  uchar hot_keys[ 1UL ][ 32UL ];
-  test_key( prog_ids[ 0 ], 21UL, 41U );
-  test_key( hot_keys[ 0 ],  22UL, 41U );
-  FD_TEST( fd_arbfilter_prog_set( f, 1UL, (uchar const (*)[32UL])prog_ids, NULL )==0 );
-  FD_TEST( fd_arbfilter_acct_set( f, 1UL, (uchar const (*)[32UL])hot_keys, NULL )==0 );
+  uchar keys[ 2UL ][ 32UL ];
+  test_key( keys[ 0 ], 1UL, 19U );
+  test_key( keys[ 1 ], 2UL, 19U );
+  FD_TEST( fd_arbfilter_acct_set( f, 2UL, (uchar const (*)[32UL])keys )==0 );
+  FD_TEST( fd_arbfilter_acct_idx( f, keys[ 0 ] )!=ULONG_MAX );
 
-  ulong ver = f->version;
-  FD_TEST( fd_arbfilter_prog_idx( f, prog_ids[ 0 ] )!=ULONG_MAX );
-  FD_TEST( fd_arbfilter_acct_idx( f, hot_keys[ 0 ] )!=ULONG_MAX );
-
-  /* 序号变奇数：等价于某个写方已经 CAS 抢到写权限但还没写完。 */
-  f->version = ver+1UL;
-  FD_TEST( fd_arbfilter_prog_idx( f, prog_ids[ 0 ] )==ULONG_MAX );
-  FD_TEST( fd_arbfilter_acct_idx( f, hot_keys[ 0 ] )==ULONG_MAX );
-
-  /* 写方写完：序号回到偶数，查询恢复。 */
-  f->version = ver+2UL;
-  FD_TEST( fd_arbfilter_prog_idx( f, prog_ids[ 0 ] )!=ULONG_MAX );
-  FD_TEST( fd_arbfilter_acct_idx( f, hot_keys[ 0 ] )!=ULONG_MAX );
+  f->version = 1UL; /* 写方崩溃留下的奇数序号 */
+  FD_TEST( fd_arbfilter_acct_idx( f, keys[ 0 ] )==ULONG_MAX );
+  FD_TEST( fd_arbfilter_prog_idx( f, keys[ 0 ] )==ULONG_MAX );
+  f->version = 2UL; /* 恢复稳定 */
+  FD_TEST( fd_arbfilter_acct_idx( f, keys[ 0 ] )!=ULONG_MAX );
 }
 
 #if FD_HAS_THREADS
 
-/* test_writer_exclusion 用两个线程验证写权限的互斥：主线程把序号手工置成
-   奇数模拟「写方 A 正在改表」，写方 B 的 prog_set 必须原地等待；只有序号
-   回到偶数之后 B 才能拿到写权限并把序号推进 +2。 */
+/* test_writer_exclusion 用两个线程同时整表替换程序表，验证 CAS 互斥：并发
+   写入不会交错成半套配置。两个线程各装一种形状（1 个程序挂 1 条前缀 vs
+   1 个程序挂 3 条前缀），结束后检查「程序表项的前缀坐标落在前缀区之内、且
+   各表项前缀条数与 pfx_cnt 自洽」。交错写入会打破这条不变量。 */
 
-static fd_arbfilter_shmem_t * test_writer_filter;
-static uchar                  test_writer_ids[ 1UL ][ 32UL ];
-static volatile int           test_writer_started;
-static volatile int           test_writer_done;
+struct test_writer_arg {
+  fd_arbfilter_shmem_t * f;
+  ulong                  pfx_cnt;
+  ulong                  iters;
+  int                    fail;
+};
 
 static void *
-test_writer_thread( void * arg FD_FN_UNUSED ) {
-  test_writer_started = 1;
-  FD_TEST( fd_arbfilter_prog_set( test_writer_filter, 1UL, (uchar const (*)[32UL])test_writer_ids, NULL )==0 );
-  test_writer_done = 1;
+test_writer_thread( void * _arg ) {
+  struct test_writer_arg * arg = (struct test_writer_arg *)_arg;
+
+  uchar key[ 32UL ];
+  test_key( key, arg->pfx_cnt, 23U );
+
+  fd_arbfilter_prog_ent_t ent[ 1UL ];
+  memset( ent, 0, sizeof(ent) );
+  memcpy( ent[ 0 ].key, key, 32UL );
+  ent[ 0 ].pfx_cnt = (uchar)arg->pfx_cnt;
+  for( ulong j=0UL; j<arg->pfx_cnt; j++ ) ent[ 0 ].pfx_len[ j ] = (uchar)( j+1UL );
+
+  for( ulong i=0UL; i<arg->iters; i++ ) {
+    if( FD_UNLIKELY( fd_arbfilter_prog_set( arg->f, 1UL, ent ) ) ) { arg->fail = 1; return NULL; }
+  }
   return NULL;
 }
 
@@ -937,247 +1076,115 @@ test_writer_exclusion( void * mem ) {
   fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
   FD_TEST( f );
 
-  test_writer_filter  = f;
-  test_writer_started = 0;
-  test_writer_done    = 0;
-  test_key( test_writer_ids[ 0 ], 31UL, 51U );
+  struct test_writer_arg a = { .f = f, .pfx_cnt = 1UL, .iters = 4096UL, .fail = 0 };
+  struct test_writer_arg b = { .f = f, .pfx_cnt = 3UL, .iters = 4096UL, .fail = 0 };
 
-  /* 写方 A 已抢占写权限：序号为 1（偶数 0 +1）。 */
-  f->version = 1UL;
+  pthread_t ta, tb;
+  FD_TEST( !pthread_create( &ta, NULL, test_writer_thread, &a ) );
+  FD_TEST( !pthread_create( &tb, NULL, test_writer_thread, &b ) );
+  FD_TEST( !pthread_join( ta, NULL ) );
+  FD_TEST( !pthread_join( tb, NULL ) );
+  FD_TEST( !a.fail && !b.fail );
 
-  pthread_t writer;
-  FD_TEST( !pthread_create( &writer, NULL, test_writer_thread, NULL ) );
-  while( !test_writer_started ) FD_SPIN_PAUSE();
-
-  /* 给写方 B 足够的时间撞上奇数序号：它必须还没有完成，也没有动表。 */
-  for( ulong i=0UL; i<1000000UL && !test_writer_done; i++ ) FD_SPIN_PAUSE();
-  FD_TEST( !test_writer_done );
-  FD_TEST( f->version==1UL );
-  FD_TEST( f->prog_cnt==0UL );
-
-  /* 写方 A 写完：序号回到偶数，B 才能 CAS 成功。 */
-  f->version = 2UL;
-  FD_TEST( !pthread_join( writer, NULL ) );
-  FD_TEST( test_writer_done );
-  FD_TEST( f->version==4UL );   /* 2 --CAS--> 3 --end--> 4 */
+  /* 稳定状态：序号为偶数，且表与前缀区自洽。 */
+  FD_TEST( !( f->version & 1UL ) );
+  ulong pfx_total = 0UL;
+  for( ulong i=0UL; i<FD_ARBFILTER_PROG_SLOT_MAX; i++ ) {
+    if( !f->prog[ i ].used ) continue;
+    FD_TEST( (ulong)f->prog[ i ].pfx_off + (ulong)f->prog[ i ].pfx_cnt <= FD_ARBFILTER_PFX_MAX );
+    pfx_total += (ulong)f->prog[ i ].pfx_cnt;
+  }
+  FD_TEST( pfx_total==f->pfx_cnt );
   FD_TEST( f->prog_cnt==1UL );
-  FD_TEST( fd_arbfilter_prog_idx( f, test_writer_ids[ 0 ] )!=ULONG_MAX );
+  FD_TEST( f->pfx_cnt==1UL || f->pfx_cnt==3UL );
 }
 
 #endif /* FD_HAS_THREADS */
 
-/* ===== 微基准（只在 `test_arbfilter bench` 时运行） =====
+/* ---------------------------------------------------------------- */
+/* 微基准（`test_arbfilter bench`）                                   */
+/* ---------------------------------------------------------------- */
 
-   目的是把「32 字节 key 的比较与哈希」从整条链路里单独拉出来量，并在同一次
-   运行、同一台机器上对比四种组合：
+/* bench_collect 量三种典型交易走完判定的耗时：
 
-     FNV-1a + fd_memeq   改造前的实现
-     FNV-1a + 字比较     只换比较
-     fd_hash32 + fd_memeq  只换哈希
-     fd_hash32 + 字比较  当前实现
+     miss      只有无关程序、没有任何热账户 → 一次指令探测后返回
+     prog_hit  指令的 program + 前缀命中 → 每条指令一次程序表探测
+     acct_hit  程序表未命中，账户表对一个可提交账户命中 → 多一次账户表探测
 
-   表布局与生产一致（2048 槽、1024 项、线性探测），查询一半命中表内 key、一半
-   是表外随机 key。输出每次查询的纳秒数与平均探测格数——后者反映哈希质量，混合
-   差会让未命中多走几格，而每多走一格就是一次随机访存。 */
-
-typedef ulong (*arb_bench_hash_t)( uchar const * );
-typedef int   (*arb_bench_eq_t)  ( uchar const *, uchar const * );
-
-static ulong
-bench_hash_fnv( uchar const * key ) {
-  ulong h = 0xcbf29ce484222325UL;
-  for( ulong i=0UL; i<4UL; i++ ) {
-    h ^= FD_LOAD( ulong, key + 8UL*i );
-    h *= 0x100000001b3UL;
-  }
-  return h;
-}
-
-static ulong
-bench_hash_fd32( uchar const * key ) {
-  return fd_hash32( key, 0x61726266696c7465UL );
-}
-
-static int
-bench_eq_cmpsb( uchar const * a,
-                uchar const * b ) {
-  return fd_memeq( a, b, 32UL );
-}
-
-/* 微基准自带一份「字比较」实现：它曾经进过生产代码，实测比 fd_memeq 慢，于是
-   被回退。留在基准里是为了以后有人想再试时能直接量，而不必改生产路径。 */
-static int
-bench_eq_words( uchar const * a,
-                uchar const * b ) {
-  return !( ( FD_LOAD( ulong, a      )^FD_LOAD( ulong, b      ) ) |
-            ( FD_LOAD( ulong, a+ 8UL )^FD_LOAD( ulong, b+ 8UL ) ) |
-            ( FD_LOAD( ulong, a+16UL )^FD_LOAD( ulong, b+16UL ) ) |
-            ( FD_LOAD( ulong, a+24UL )^FD_LOAD( ulong, b+24UL ) ) );
-}
-
-static ulong
-bench_rand( ulong * st ) {
-  ulong x = *st;
-  x ^= x<<13; x ^= x>>7; x ^= x<<17;
-  *st = x;
-  return x;
-}
-
-static void
-bench_one( char const *    name,
-           arb_bench_hash_t hash,
-           arb_bench_eq_t   eq ) {
-  enum { SLOT_CNT = 2048UL, ENT_CNT = 1024UL, LOOKUP_CNT = 2000000UL };
-
-  static uchar ent_key[ SLOT_CNT ][ 32UL ];
-  static uchar ent_used[ SLOT_CNT ];
-  static uchar probes [ ENT_CNT ][ 32UL ]; /* 一半查询用表内 key，一半用表外 key */
-
-  memset( ent_used, 0, sizeof(ent_used) );
-
-  ulong mask = SLOT_CNT - 1UL;
-  ulong rng  = 0x9e3779b97f4a7c15UL;
-
-  /* 装表：与生产一致的线性探测插入。 */
-  for( ulong i=0UL; i<ENT_CNT; i++ ) {
-    uchar key[ 32UL ];
-    for( ulong w=0UL; w<4UL; w++ ) {
-      ulong v = bench_rand( &rng );
-      memcpy( key + 8UL*w, &v, 8UL );
-    }
-    ulong idx = hash( key ) & mask;
-    while( ent_used[ idx ] ) idx = (idx + 1UL) & mask;
-    ent_used[ idx ] = 1;
-    memcpy( ent_key[ idx ], key, 32UL );
-    memcpy( probes[ i ], key, 32UL );
-  }
-
-  /* 查询序列：偶数下标的查询改用表外 key，保证一半未命中。 */
-  for( ulong i=0UL; i<ENT_CNT; i++ ) {
-    if( i & 1UL ) continue;
-    uchar miss[ 32UL ];
-    for( ulong w=0UL; w<4UL; w++ ) {
-      ulong v = bench_rand( &rng );
-      memcpy( miss + 8UL*w, &v, 8UL );
-    }
-    memcpy( probes[ i ], miss, 32UL );
-  }
-
-  ulong probes_total = 0UL;
-  ulong found        = 0UL;
-
-  struct timespec t0, t1;
-  clock_gettime( CLOCK_MONOTONIC, &t0 );
-  for( ulong n=0UL; n<LOOKUP_CNT; n++ ) {
-    uchar const * key = probes[ n % ENT_CNT ];
-    ulong         idx = hash( key ) & mask;
-    for( ulong probe=0UL; probe<=mask; probe++ ) {
-      probes_total++;
-      if( !ent_used[ idx ] ) break;
-      if( FD_UNLIKELY( eq( ent_key[ idx ], key ) ) ) { found++; break; }
-      idx = (idx + 1UL) & mask;
-    }
-  }
-  clock_gettime( CLOCK_MONOTONIC, &t1 );
-
-  double ns = ( (double)( t1.tv_sec - t0.tv_sec )*1e9 + (double)( t1.tv_nsec - t0.tv_nsec ) ) / (double)LOOKUP_CNT;
-
-  /* 表里每个 key 都在，偶数位是表外 key：命中数应约为一半。 */
-  FD_LOG_NOTICE(( "BENCH %-22s %6.2f ns/查询  平均 %.2f 格  命中 %lu/%lu",
-                  name, ns, (double)probes_total/(double)LOOKUP_CNT,
-                  (ulong)found, (ulong)LOOKUP_CNT ));
-}
-
-/* bench_collect 量「一笔交易走完三轮过滤」的实际耗时，而不是单次查找的价格：
-   前两轮查的是程序表（128 槽，全在 L1），第三轮查的是热账户表（2048 槽，68 KiB，
-   主要在 L2），所以单次查找的 ns 不能直接乘次数。
-
-   两个场景各量一次：
-     miss  第①②轮都没命中关注程序 → 短路返回，第三轮一次都不探测
-     hit   第②轮命中程序、第③轮在 4 个可提交账户里命中 1 个热账户 */
+   热路径上绝大多数交易走 miss，因此这个数才是 exec tile 的常态代价。 */
 
 static void
 bench_collect( void * mem ) {
+  enum { PROG_CNT = 64UL, ACCT_CNT = 512UL, ACC_TOTAL = 20UL, LOOKUPS = 200000UL };
+
   fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
   FD_TEST( f );
 
-  enum { PROG_CNT = 64UL, ACCT_CNT = 512UL, ACCT_TOTAL = 20UL, LOOKUPS = 1000000UL };
+  uchar pfx1[ 1UL ] = { 0x07U };
+  fd_arbfilter_prog_ent_t prog_ents[ PROG_CNT ];
+  uchar                   prog_key [ PROG_CNT ][ 32UL ];
+  for( ulong i=0UL; i<PROG_CNT; i++ ) {
+    test_key( prog_key[ i ], 300UL+i, 151U );
+    test_prog_ent( &prog_ents[ i ], prog_key[ i ], 1U, pfx1 );
+  }
+  FD_TEST( fd_arbfilter_prog_set( f, PROG_CNT, prog_ents )==0 );
 
-  /* 两张表都按生产的装载率 0.5 装。 */
-  uchar prog_key[ PROG_CNT ][ 32UL ];
   uchar acct_key[ ACCT_CNT ][ 32UL ];
-  for( ulong i=0UL; i<PROG_CNT; i++ ) test_key( prog_key[ i ], 300UL+i, 151U );
   for( ulong i=0UL; i<ACCT_CNT; i++ ) test_key( acct_key[ i ], 400UL+i, 151U );
-  FD_TEST( fd_arbfilter_prog_set( f, PROG_CNT, (uchar const (*)[32UL])prog_key, NULL )==0 );
-  FD_TEST( fd_arbfilter_acct_set( f, ACCT_CNT, (uchar const (*)[32UL])acct_key, NULL )==0 );
+  FD_TEST( fd_arbfilter_acct_set( f, ACCT_CNT, (uchar const (*)[32UL])acct_key )==0 );
 
-  /* 一笔典型的 DeFi 交易：20 个静态账户、2 条指令、4 个可提交可写账户。
-     账户 [1] 是关注程序（CPI 形态），账户 [2] 是热账户，其余是无关账户。 */
-  uchar accs[ ACCT_TOTAL ][ 32UL ];
-  for( ulong i=0UL; i<ACCT_TOTAL; i++ ) test_key( accs[ i ], 500UL+i, 151U );
-  memcpy( accs[ 1 ], prog_key[ 3 ], 32UL );
-  memcpy( accs[ 2 ], acct_key[ 7 ], 32UL );
+  uchar accs[ ACC_TOTAL ][ 32UL ];
+  for( ulong i=0UL; i<ACC_TOTAL; i++ ) test_key( accs[ i ], 500UL+i, 151U );
 
-  uchar writable[ ACCT_TOTAL ];
-  uchar touched [ ACCT_TOTAL ];
-  uchar acquired[ ACCT_TOTAL ];
+  uchar writable[ ACC_TOTAL ];
+  uchar touched [ ACC_TOTAL ];
+  uchar acquired[ ACC_TOTAL ];
   memset( writable, 0, sizeof(writable) );
   memset( touched,  0, sizeof(touched ) );
   memset( acquired, 0, sizeof(acquired) );
   for( ulong i=0UL; i<4UL; i++ ) { writable[ i ]=1U; touched[ i ]=1U; acquired[ i ]=1U; }
-  writable[ 2 ] = 1U; /* 热账户可提交 */
-  touched [ 2 ] = 1U;
-  acquired[ 2 ] = 1U;
 
-  uchar txn_mem[ 512UL ] __attribute__((aligned(alignof(fd_txn_t))));
-  fd_txn_t * txn = test_txn_init( txn_mem, 2UL, ACCT_TOTAL );
-  txn->instr[ 0 ].program_id = 0U; /* 付款方，不在程序表里 */
-  txn->instr[ 1 ].program_id = 0U;
+  fd_txn_instr_trace_t trace[ 2UL ];
+  fd_arbfilter_rule_t  rules[ FD_ARBNOTIFY_RULE_MAX ];
+  uchar                keys [ FD_ARBNOTIFY_KEY_MAX ][ 32UL ];
+  ulong                rule_cnt, key_cnt;
 
-  fd_arbfilter_hit_t hits[ FD_ARBNOTIFY_KEY_MAX ];
-  struct timespec t0, t1;
-  ulong sink = 0UL;
+  uchar d7[ 1UL ] = { 0x07U };
+  uchar d8[ 1UL ] = { 0x08U };
 
-  /* 场景 1：全部命中程序（账户 [1] 是关注程序），第三轮探 4 个账户。 */
-  clock_gettime( CLOCK_MONOTONIC, &t0 );
-  for( ulong n=0UL; n<LOOKUPS; n++ ) {
-    ulong cnt = 0UL, more = 0UL, emitted = 0UL;
-    sink += fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, ACCT_TOTAL,
-                                  writable, touched, acquired, 1,
-                                  &emitted, hits, &cnt, &more, NULL, NULL, 0UL, FD_ARBNOTIFY_KEY_MAX );
-    sink += cnt;
+  static char const * names[ 3UL ] = { "miss", "prog_hit", "acct_hit" };
+  for( ulong scenario=0UL; scenario<3UL; scenario++ ) {
+    /* 每个场景重装一遍账户 [1]/[2]，让它们分别是「关注程序」「热账户」。 */
+    test_key( accs[ 1 ], 600UL, 151U );
+    test_key( accs[ 2 ], 601UL, 151U );
+    ulong trace_cnt = 2UL;
+    if( scenario==1UL ) { memcpy( accs[ 1 ], prog_key[ 3 ], 32UL ); test_trace( &trace[ 0 ], 1UL, 1U, d7 ); }
+    else                { memcpy( accs[ 1 ], prog_key[ 3 ], 32UL ); test_trace( &trace[ 0 ], 1UL, 1U, d8 ); }
+    test_trace( &trace[ 1 ], 0UL, 1U, d8 );
+    if( scenario==2UL ) memcpy( accs[ 2 ], acct_key[ 7 ], 32UL );
+
+    ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_TOTAL,
+                                       writable, touched, acquired, 1,
+                                       trace, trace_cnt, 0,
+                                       rules, &rule_cnt, FD_ARBNOTIFY_RULE_MAX,
+                                       keys, NULL, &key_cnt, FD_ARBNOTIFY_KEY_MAX, NULL );
+    FD_TEST( bits!=0UL );
+
+    struct timespec t0, t1;
+    clock_gettime( CLOCK_MONOTONIC, &t0 );
+    for( ulong n=0UL; n<LOOKUPS; n++ ) {
+      fd_arbfilter_collect( f, (uchar const *)accs, ACC_TOTAL,
+                            writable, touched, acquired, 1,
+                            trace, trace_cnt, 0,
+                            rules, &rule_cnt, FD_ARBNOTIFY_RULE_MAX,
+                            keys, NULL, &key_cnt, FD_ARBNOTIFY_KEY_MAX, NULL );
+    }
+    clock_gettime( CLOCK_MONOTONIC, &t1 );
+
+    double ns = ( (double)( t1.tv_sec - t0.tv_sec )*1e9 + (double)( t1.tv_nsec - t0.tv_nsec ) ) / (double)LOOKUPS;
+    FD_LOG_NOTICE(( "BENCH collect %-9s %7.2f ns/交易（%lu 个账户、%lu 条指令）",
+                    names[ scenario ], ns, (ulong)ACC_TOTAL, trace_cnt ));
   }
-  clock_gettime( CLOCK_MONOTONIC, &t1 );
-  double ns_hit = ( (double)( t1.tv_sec - t0.tv_sec )*1e9 + (double)( t1.tv_nsec - t0.tv_nsec ) ) / (double)LOOKUPS;
-
-  /* 场景 2：把关注程序账户换掉，第①②轮都不命中 → 短路。 */
-  memcpy( accs[ 1 ], accs[ 5 ], 32UL );
-  clock_gettime( CLOCK_MONOTONIC, &t0 );
-  for( ulong n=0UL; n<LOOKUPS; n++ ) {
-    ulong cnt = 0UL, more = 0UL, emitted = 0UL;
-    sink += fd_arbfilter_collect( f, txn, NULL, (uchar const *)accs, ACCT_TOTAL,
-                                  writable, touched, acquired, 1,
-                                  &emitted, hits, &cnt, &more, NULL, NULL, 0UL, FD_ARBNOTIFY_KEY_MAX );
-    sink += cnt;
-  }
-  clock_gettime( CLOCK_MONOTONIC, &t1 );
-  double ns_miss = ( (double)( t1.tv_sec - t0.tv_sec )*1e9 + (double)( t1.tv_nsec - t0.tv_nsec ) ) / (double)LOOKUPS;
-
-  FD_TEST( sink!=ULONG_MAX ); /* 防止整个循环被优化掉 */
-
-  FD_LOG_NOTICE(( "TRANSACTION 三轮全走（程序命中 + 4 个可提交账户）: %6.1f ns", ns_hit ));
-  FD_LOG_NOTICE(( "TRANSACTION 短路返回（程序表未命中）:                 %6.1f ns", ns_miss ));
-
-  (void)mem;
-}
-
-static void
-bench_all( void * mem ) {
-  bench_one( "FNV-1a + fd_memeq",   bench_hash_fnv,  bench_eq_cmpsb );
-  bench_one( "FNV-1a + 字比较",     bench_hash_fnv,  bench_eq_words );
-  bench_one( "fd_hash32 + fd_memeq",bench_hash_fd32, bench_eq_cmpsb );
-  bench_one( "fd_hash32 + 字比较",  bench_hash_fd32, bench_eq_words );
-  bench_collect( mem );
 }
 
 int
@@ -1187,10 +1194,9 @@ main( int     argc,
 
   /* 微基准不依赖工作区，单独一条路径，不进 CI 的常规执行。 */
   if( argc>1 && !strcmp( argv[ 1 ], "bench" ) ) {
-    /* 三轮过滤要一块格式化的过滤器内存，借用工作区之前先自己 new 一块普通内存。 */
     static uchar bench_mem[ 1UL<<20 ] __attribute__((aligned(4096)));
     memset( bench_mem, 0, sizeof(bench_mem) );
-    bench_all( bench_mem );
+    bench_collect( bench_mem );
     fd_halt();
     return 0;
   }
@@ -1205,19 +1211,19 @@ main( int     argc,
   void * mem = fd_wksp_alloc_laddr( wksp, fd_arbfilter_align(), fd_arbfilter_footprint(), 1UL );
   FD_TEST( mem );
 
-  test_new_join       ( mem );
-  test_prog_set       ( mem );
-  test_acct_set       ( mem );
-  test_match          ( mem );
-  test_match_empty    ( mem );
-  test_collect        ( mem );
-  test_collect_commit ( mem );
-  test_collect_tags   ( mem );
-  test_collect_prog_tags( mem );
-  test_collect_parts  ( mem );
-  test_notify_fill    ( );
-  test_probe_bound    ( mem );
-  test_stuck_writer   ( mem );
+  test_new_join        ( mem );
+  test_prog_set        ( mem );
+  test_acct_set        ( mem );
+  test_pfx_match       ( mem );
+  test_match           ( mem );
+  test_match_acc_fallback( mem );
+  test_collect_prog_bitmap( mem );
+  test_collect_rules_full( mem );
+  test_collect_acc_keys( mem );
+  test_collect_many_accounts( mem );
+  test_notify_fill     ( );
+  test_probe_bound     ( mem );
+  test_stuck_writer    ( mem );
 #if FD_HAS_THREADS
   test_writer_exclusion( mem );
 #endif
