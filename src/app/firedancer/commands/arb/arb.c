@@ -453,6 +453,100 @@ arb_accdb_leave( config_t *       config,
   ro->fd_ro = -1;
 }
 
+/* arb_layout 打印外部进程（crates/fd）接入本验证器所需的定位信息：对象在哪个
+   工作区文件里、文件内的字节偏移、记录尺寸。crates/fd 按设计不解析拓扑，这些
+   数字必须由验证器给出；否则调用方只能自己复刻一遍拓扑布局。
+
+   输出是逐行的 key=value，字段顺序固定，便于脚本解析：
+
+     filter   file=<wksp> offset=<n> size=<n>
+     link     name=arb_notify kind_id=0 rec_sz=2544 mcache_file=.. mcache_offset=..
+              dcache_file=.. dcache_offset=..
+     accdb    file=<wksp> offset=<n>
+     epoch    file=<wksp> offset=<n>
+     accounts accounts_db=<path> */
+
+static char const *
+arb_wksp_file( config_t const * config,
+               ulong            page_sz,
+               char const *     app_name,
+               char const *     wksp_name ) {
+  static char path[ PATH_MAX ];
+  char const * sub = page_sz==FD_SHMEM_GIGANTIC_PAGE_SZ ? "gigantic" : "huge";
+  if( FD_UNLIKELY( !fd_cstr_printf_check( path, sizeof(path), NULL, "%s/.%s/%s_%s.wksp",
+                                          config->hugetlbfs.mount_path, sub, app_name, wksp_name ) ) )
+    FD_LOG_ERR(( "workspace path is too long" ));
+  return path;
+}
+
+static ulong
+arb_obj_id( fd_topo_t *  topo,
+            char const * key ) {
+  ulong obj_id = fd_pod_query_ulong( topo->props, key, ULONG_MAX );
+  if( FD_UNLIKELY( obj_id==ULONG_MAX ) ) FD_LOG_ERR(( "object `%s` not found in the topology properties", key ));
+  return obj_id;
+}
+
+static void
+arb_layout_obj( config_t const * config,
+                fd_topo_t *      topo,
+                char const *     tag,
+                char const *     key ) {
+  ulong obj_id = arb_obj_id( topo, key );
+  fd_topo_obj_t const * obj  = &topo->objs[ obj_id ];
+  fd_topo_wksp_t const * wksp = &topo->workspaces[ obj->wksp_id ];
+  printf( "%-8s file=%s offset=%lu\n",
+          tag,
+          arb_wksp_file( config, wksp->page_sz, topo->app_name, wksp->name ),
+          obj->offset );
+}
+
+static void
+arb_layout( config_t * config ) {
+  fd_topo_t * topo = &config->topo;
+
+  arb_layout_obj( config, topo, "filter", "arbfilter" );
+  printf( "filter   size=%lu\n", (ulong)sizeof(fd_arbfilter_shmem_t) );
+
+  char const * link_names[ 2 ] = { FD_ARBNOTIFY_LINK_LE, FD_ARBNOTIFY_LINK_RP };
+  for( ulong i=0UL; i<2UL; i++ ) {
+    char const * name = link_names[ i ];
+
+    char key[ 64 ];
+    FD_TEST( fd_cstr_printf_check( key, sizeof(key), NULL, "%s.cnt", name ) );
+    ulong cnt    = fd_pod_query_ulong( topo->props, key, 0UL );
+    FD_TEST( fd_cstr_printf_check( key, sizeof(key), NULL, "%s.rec_sz", name ) );
+    ulong rec_sz = fd_pod_query_ulong( topo->props, key, ULONG_MAX );
+    if( FD_UNLIKELY( rec_sz==ULONG_MAX ) ) FD_LOG_ERR(( "props `%s.rec_sz` not found, the running validator was built without arbfilter", name ));
+
+    for( ulong kind_id=0UL; kind_id<cnt; kind_id++ ) {
+      char mcache_key[ 64 ];
+      char dcache_key[ 64 ];
+      FD_TEST( fd_cstr_printf_check( mcache_key, sizeof(mcache_key), NULL, "%s.%lu.mcache", name, kind_id ) );
+      FD_TEST( fd_cstr_printf_check( dcache_key, sizeof(dcache_key), NULL, "%s.%lu.dcache", name, kind_id ) );
+
+      ulong mcache_obj_id = arb_obj_id( topo, mcache_key );
+      ulong dcache_obj_id = arb_obj_id( topo, dcache_key );
+      fd_topo_obj_t const * mcache_obj = &topo->objs[ mcache_obj_id ];
+      fd_topo_obj_t const * dcache_obj = &topo->objs[ dcache_obj_id ];
+      fd_topo_wksp_t const * mcache_wksp = &topo->workspaces[ mcache_obj->wksp_id ];
+      fd_topo_wksp_t const * dcache_wksp = &topo->workspaces[ dcache_obj->wksp_id ];
+
+      printf( "link     name=%s kind_id=%lu rec_sz=%lu mcache_file=%s mcache_offset=%lu "
+              "dcache_file=%s dcache_offset=%lu\n",
+              name, kind_id, rec_sz,
+              arb_wksp_file( config, mcache_wksp->page_sz, topo->app_name, mcache_wksp->name ),
+              mcache_obj->offset,
+              arb_wksp_file( config, dcache_wksp->page_sz, topo->app_name, dcache_wksp->name ),
+              dcache_obj->offset );
+    }
+  }
+
+  arb_layout_obj( config, topo, "accdb", "accdb" );
+  arb_layout_obj( config, topo, "epoch", "accdb_epoch.arb" );
+  printf( "accounts accounts_db=%s\n", config->paths.accounts );
+}
+
 static void
 arb_account( args_t *   args,
              config_t * config ) {
@@ -730,6 +824,7 @@ arb_cmd_fn( args_t *   args,
   else if( !strcmp( args->arb.cmd, "filter-set"  ) ) arb_filter_set ( args, config );
   else if( !strcmp( args->arb.cmd, "account"     ) ) arb_account    ( args, config );
   else if( !strcmp( args->arb.cmd, "watch"       ) ) arb_watch      ( config );
+  else if( !strcmp( args->arb.cmd, "layout"      ) ) arb_layout     ( config );
   else FD_LOG_ERR(( "unknown subcommand `%s`", args->arb.cmd ));
 }
 
@@ -799,6 +894,7 @@ arb_args_help( fd_action_help_t * help ) {
   fd_action_help_arg( help, "filter-set",  NULL, "Replace the program table (id + instruction prefixes) and/or the hot account table" );
   fd_action_help_arg( help, "account",     "<address>", "Read one account out of the running validator's accdb" );
   fd_action_help_arg( help, "watch",       NULL, "Consume the arbitrage hit rings and read every published account" );
+  fd_action_help_arg( help, "layout",      NULL, "Print the shared memory locations an external consumer needs (wksp file + object offset)" );
   fd_action_help_arg( help, "--prog", "<address>:<hex-prefix>[:<idx,...>]",
                      "Program, instruction prefix (1..8 hex bytes) and the instruction-account indexes to publish (repeatable, replaces the whole program table)" );
   fd_action_help_arg( help, "--acct", "<address>", "Hot account key to add to the filter (repeatable, replaces the whole table)" );
@@ -828,6 +924,10 @@ action_t fd_action_arb = {
                     "  watch [--limit <n>] [--keys-only]\n"
                     "                                consume the arb_notify / arb_notify_rp rings and\n"
                     "                                read every published account out of the accdb\n"
+                    "  layout                        print the wksp file and object offset of the\n"
+                    "                                arbfilter, both hit rings, accdb and its epoch\n"
+                    "                                fseq, plus the accounts.db path, for an external\n"
+                    "                                consumer (crates/fd) to map them\n"
                     "\n"
                     "A transaction hits when an executed instruction (outer or CPI) calls a watched\n"
                     "program with a matching instruction prefix. Rule hits publish the accounts the\n"
@@ -850,6 +950,6 @@ action_t fd_action_arb = {
                     "are replaced.  filter-dump and account read only.  watch is a reference\n"
                     "consumer of the hit rings: they have no in-validator consumer, so a slow\n"
                     "reader skips stale records instead of blocking the exec tiles.",
-  .usage          = "arb <filter-dump|filter-set|account|watch> [OPTIONS]",
+  .usage          = "arb <filter-dump|filter-set|account|watch|layout> [OPTIONS]",
   .args_help      = arb_args_help,
 };
