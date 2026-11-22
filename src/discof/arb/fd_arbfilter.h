@@ -58,8 +58,8 @@
    内存布局版本：只要结构体布局发生变化（表项加字段、计数器增删等）就必须
    把版本号加一，否则新二进制 join 旧验证器的共享内存时校验会通过，而按新
    布局解读旧数据会静默错位。当前版本对应「程序表挂指令前缀、程序与账户表
-   项都不再带 tag」的布局。 */
-#define FD_ARBFILTER_MAGIC (0x415242464C545233UL) /* "ARBFLTR3" */
+   项都不再带 tag、单程序最多 32 条前缀」的布局。 */
+#define FD_ARBFILTER_MAGIC (0x415242464C545234UL) /* "ARBFLTR4" */
 
 /* FD_ARBFILTER_ALIGN 是 arbfilter 内存区域的对齐要求。 */
 
@@ -74,8 +74,9 @@
    整张表。热路径上绝大多数交易是未命中，所以上限必须钉在 0.5。
 
    程序表 128 槽 / 64 条目，每槽 36 字节（32 字节 key + 前缀区坐标），整张
-   表约 4.5 KiB；前缀区 512 条 / 每条 9 字节，约 4.5 KiB；热账户表 2048
-   槽 / 1024 条目，每槽 33 字节，约 66 KiB，常驻 L2。 */
+   表约 4.5 KiB；前缀区 2048 条 / 每条 24 字节，约 48 KiB；热账户表 2048
+   槽 / 1024 条目，每槽 33 字节，约 66 KiB，常驻 L2。整个对象 121480 字节，
+   约 118.6 KiB。 */
 #define FD_ARBFILTER_PROG_SLOT_MAX  (128UL)  /* 槽数，必须是 2 的幂 */
 #define FD_ARBFILTER_PROG_ENTRY_MAX (64UL)   /* 可配置的程序 id 上限 */
 #define FD_ARBFILTER_ACCT_SLOT_MAX  (2048UL) /* 槽数，必须是 2 的幂 */
@@ -86,11 +87,15 @@
    dark-amm 这类程序只用 1 字节。因此前缀存的是「长度 + 实际字节」，比较时
    只比 len 个字节，不要求对齐到 8。
 
-   FD_ARBFILTER_PFX_PER_PROG_MAX 是单个程序最多挂多少条前缀；
-   FD_ARBFILTER_PFX_MAX 是整个前缀区的容量（按程序条目上限铺满最坏情况算），
-   因此任何一个合法的 prog_set 请求都装得下。 */
+   FD_ARBFILTER_PFX_PER_PROG_MAX 是单个程序最多挂多少条前缀；它同时受两处约束：
+   fd_arbfilter_prog_t.pfx_cnt 是 uchar（最多 255 条），而 FD_ARBFILTER_PFX_MAX
+   是整个前缀区的容量（按程序条目上限铺满最坏情况算），因此任何一个合法的
+   prog_set 请求都装得下。
+
+   热路径的代价随这个上限线性变化：判定要扫完命中程序的全部前缀，因此它决定
+   了单条指令最坏情况下的扫描窗口（32 条 = 768 字节，容得进 L1）。 */
 #define FD_ARBFILTER_PFX_SZ_MAX       (8UL)
-#define FD_ARBFILTER_PFX_PER_PROG_MAX (8UL)
+#define FD_ARBFILTER_PFX_PER_PROG_MAX (32UL)
 #define FD_ARBFILTER_PFX_MAX (FD_ARBFILTER_PFX_PER_PROG_MAX*FD_ARBFILTER_PROG_ENTRY_MAX)
 
 /* FD_ARBFILTER_SEQ_RETRY 限制读方在撞上并发写入时重试的次数。用尽后
