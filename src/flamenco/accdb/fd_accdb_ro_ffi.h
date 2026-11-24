@@ -3,7 +3,7 @@
 
 /* fd_accdb_ro_ffi 是账户库只读 join 的进程外 C ABI：给验证器之外的进程（Rust 侧的
    `fd`）使用，把 `fd_accdb_join_readonly` 与 `fd_accdb_read_one_nocache` 包成
-   四个只接受普通参数与指针的函数，调用方无需包含任何 firedancer 头文件。
+   五个只接受普通参数与指针的函数，调用方无需包含任何 firedancer 头文件。
 
    为什么需要这一层：只读 join 要用到 `fd_accdb_shmem_t` 的私有字段（`max_live_slots`）
    与 `fd_fseq_join` 的 join 语义，这些细节属于 firedancer 的实现，跨语言重复实现只会
@@ -56,6 +56,17 @@ fd_accdb_ro_ffi_read( fd_accdb_ro_ffi_t * ctx,
 uint
 fd_accdb_ro_ffi_fork_gen( fd_accdb_ro_ffi_t * ctx,
                           ushort              fork_id );
+
+/* fd_accdb_ro_ffi_root_fork 返回当前根 fork 的编号；账户库还没有根 fork（启动中）或
+   ctx 为空时返回 USHORT_MAX。
+
+   这个编号与从 `banks` 对象读出的根 bank 的 accdb fork 编号是同一个值。根 fork 只会
+   前移：发布新编号在前、释放旧槽位在后，因此拿它配一次 fd_accdb_ro_ffi_fork_gen 就能
+   当读取坐标用，读取期间旧根被回收也不会把别的内容当成它的账户（见 fd_accdb.h 的
+   线程模型）。 */
+
+ushort
+fd_accdb_ro_ffi_root_fork( fd_accdb_ro_ffi_t * ctx );
 
 /* fd_accdb_ro_ffi_leave 释放 join 状态与上下文。ctx 可以为 NULL。 */
 

@@ -57,6 +57,9 @@ endif
 
 $(call add-hdrs,fd_bank.h)
 $(call add-objs,fd_bank,fd_flamenco)
+
+$(call add-hdrs,fd_bank_ro_ffi.h)
+$(call add-objs,fd_bank_ro_ffi,fd_flamenco)
 ifdef FD_HAS_HOSTED
 $(call make-unit-test,test_bank,test_bank,fd_flamenco fd_ballet fd_util)
 $(call run-unit-test,test_bank)

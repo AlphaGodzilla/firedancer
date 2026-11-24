@@ -15,6 +15,7 @@
 #include "../../../../flamenco/runtime/fd_public_programs.h"     /* fd_pubkey_is_public_program, fd_pubkey_is_native_runtime_program */
 #include "../../../../flamenco/runtime/program/fd_precompiles.h" /* fd_executor_lookup_native_precompile_program */
 #include "../../../../flamenco/runtime/fd_runtime_const.h"
+#include "../../../../flamenco/runtime/fd_bank_ro_ffi.h"
 #include "../../../../ballet/base58/fd_base58.h"
 #include "../../../../util/pod/fd_pod.h"
 #include "../../../../util/pod/fd_pod_format.h"
@@ -462,6 +463,7 @@ arb_accdb_leave( config_t *       config,
      filter   file=<wksp> offset=<n> size=<n>
      link     name=arb_notify kind_id=0 rec_sz=2544 mcache_file=.. mcache_offset=..
               dcache_file=.. dcache_offset=..
+     banks    file=<wksp> offset=<n>
      accdb    file=<wksp> offset=<n>
      epoch    file=<wksp> offset=<n>
      accounts accounts_db=<path> */
@@ -542,6 +544,8 @@ arb_layout( config_t * config ) {
     }
   }
 
+  arb_layout_obj( config, topo, "banks", "banks" );
+
   arb_layout_obj( config, topo, "accdb", "accdb" );
   arb_layout_obj( config, topo, "epoch", "accdb_epoch.arb" );
   printf( "accounts accounts_db=%s\n", config->paths.accounts );
@@ -586,6 +590,46 @@ arb_account( args_t *   args,
   }
 
   arb_accdb_leave( config, &ro );
+}
+
+/* arb_blockhash 读根 bank 的 recent blockhash：外部消费端要拿它组交易，根 fork
+   上读到的账户状态与这条 blockhash 属于同一个快照。读法与 crates/fd 的
+   `bank::BanksReadonly::root` 相同，两边的结果可以互相对照。 */
+
+static void
+arb_blockhash( config_t * config ) {
+  fd_topo_t * topo = &config->topo;
+
+  ulong obj_id = arb_obj_id( topo, "banks" );
+  fd_topo_obj_t const * obj = &topo->objs[ obj_id ];
+  fd_topo_join_workspace( topo, &topo->workspaces[ obj->wksp_id ],
+                          FD_SHMEM_JOIN_MODE_READ_ONLY, FD_TOPO_CORE_DUMP_LEVEL_DISABLED );
+
+  fd_bank_ro_ffi_t * banks = fd_bank_ro_ffi_join( fd_topo_obj_laddr( topo, obj_id ) );
+  if( FD_UNLIKELY( !banks ) )
+    FD_LOG_ERR(( "failed to join the banks object, the running validator is probably using an "
+                 "incompatible version of this binary" ));
+
+  uchar  blockhash[ 32UL ];
+  ulong  slot         = 0UL;
+  ulong  block_height = 0UL;
+  ushort fork_id      = 0U;
+  int res = fd_bank_ro_ffi_root( banks, blockhash, &slot, &block_height, &fork_id );
+  if( FD_UNLIKELY( res==FD_BANK_RO_FFI_BUSY ) )
+    FD_LOG_ERR(( "the root bank kept advancing while reading, retry" ));
+  if( FD_UNLIKELY( res==FD_BANK_RO_FFI_EMPTY ) )
+    FD_LOG_ERR(( "the root bank's blockhash queue is empty, no blockhash to return yet" ));
+  if( FD_UNLIKELY( res!=FD_BANK_RO_FFI_OK ) )
+    FD_LOG_ERR(( "no root bank yet (banks not initialized)" ));
+
+  FD_BASE58_ENCODE_32_BYTES( blockhash, blockhash_b58 );
+  printf( "blockhash         %s\n", blockhash_b58 );
+  printf( "slot              %lu\n", slot );
+  printf( "block_height      %lu\n", block_height );
+  printf( "last_valid_height %lu\n", block_height+FD_BANK_RO_FFI_MAX_PROCESSING_AGE );
+  printf( "fork              %u\n", (uint)fork_id );
+
+  fd_bank_ro_ffi_leave( banks );
 }
 
 /* arb watch 是命中通知环的参考实现：它裸消费 `arb_notify` /
@@ -823,6 +867,7 @@ arb_cmd_fn( args_t *   args,
   if     ( !strcmp( args->arb.cmd, "filter-dump" ) ) arb_filter_dump( config );
   else if( !strcmp( args->arb.cmd, "filter-set"  ) ) arb_filter_set ( args, config );
   else if( !strcmp( args->arb.cmd, "account"     ) ) arb_account    ( args, config );
+  else if( !strcmp( args->arb.cmd, "blockhash"   ) ) arb_blockhash  ( config );
   else if( !strcmp( args->arb.cmd, "watch"       ) ) arb_watch      ( config );
   else if( !strcmp( args->arb.cmd, "layout"      ) ) arb_layout     ( config );
   else FD_LOG_ERR(( "unknown subcommand `%s`", args->arb.cmd ));
@@ -893,6 +938,7 @@ arb_args_help( fd_action_help_t * help ) {
   fd_action_help_arg( help, "filter-dump", NULL, "Print the filter configuration and the exec tile counters" );
   fd_action_help_arg( help, "filter-set",  NULL, "Replace the program table (id + instruction prefixes) and/or the hot account table" );
   fd_action_help_arg( help, "account",     "<address>", "Read one account out of the running validator's accdb" );
+  fd_action_help_arg( help, "blockhash",   NULL, "Read the root bank's recent blockhash and the accdb fork it belongs to" );
   fd_action_help_arg( help, "watch",       NULL, "Consume the arbitrage hit rings and read every published account" );
   fd_action_help_arg( help, "layout",      NULL, "Print the shared memory locations an external consumer needs (wksp file + object offset)" );
   fd_action_help_arg( help, "--prog", "<address>:<hex-prefix>[:<idx,...>]",
@@ -921,13 +967,15 @@ action_t fd_action_arb = {
                     "                                --acct replaces the hot account table (pool accounts)\n"
                     "  account <address>             print lamports, owner, executable and data of\n"
                     "                                one account at the current root fork\n"
+                    "  blockhash                     print the root bank's recent blockhash, slot,\n"
+                    "                                block height and the accdb fork it belongs to\n"
                     "  watch [--limit <n>] [--keys-only]\n"
                     "                                consume the arb_notify / arb_notify_rp rings and\n"
                     "                                read every published account out of the accdb\n"
                     "  layout                        print the wksp file and object offset of the\n"
-                    "                                arbfilter, both hit rings, accdb and its epoch\n"
-                    "                                fseq, plus the accounts.db path, for an external\n"
-                    "                                consumer (crates/fd) to map them\n"
+                    "                                arbfilter, both hit rings, banks, accdb and its\n"
+                    "                                epoch fseq, plus the accounts.db path, for an\n"
+                    "                                external consumer (crates/fd) to map them\n"
                     "\n"
                     "A transaction hits when an executed instruction (outer or CPI) calls a watched\n"
                     "program with a matching instruction prefix. Rule hits publish the accounts the\n"
@@ -947,9 +995,9 @@ action_t fd_action_arb = {
                     "token account, memo). Watch the accounts they touch with --acct instead.\n"
                     "\n"
                     "filter-set takes effect immediately; exec tiles keep matching while the tables\n"
-                    "are replaced.  filter-dump and account read only.  watch is a reference\n"
+                    "are replaced.  filter-dump, account and blockhash read only.  watch is a\n"
                     "consumer of the hit rings: they have no in-validator consumer, so a slow\n"
                     "reader skips stale records instead of blocking the exec tiles.",
-  .usage          = "arb <filter-dump|filter-set|account|watch|layout> [OPTIONS]",
+  .usage          = "arb <filter-dump|filter-set|account|blockhash|watch|layout> [OPTIONS]",
   .args_help      = arb_args_help,
 };
