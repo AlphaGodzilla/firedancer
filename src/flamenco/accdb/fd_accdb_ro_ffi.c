@@ -2,7 +2,7 @@
 
 #include "fd_accdb.h"
 #include "fd_accdb_shmem.h"
-#include "fd_accdb_private.h" /* fd_accdb_shmem_t::max_live_slots */
+#include "fd_accdb_private.h" /* fd_accdb_shmem_t::max_live_slots, root_fork_id */
 #include "../../tango/fseq/fd_fseq.h"
 #include "../../util/bits/fd_bits.h"
 
@@ -13,8 +13,9 @@
    文件描述符都由调用方持有。 */
 
 struct fd_accdb_ro_ffi {
-  fd_accdb_t * accdb;
-  void *       join_alloc;
+  fd_accdb_t *       accdb;
+  fd_accdb_shmem_t * shmem; /* 只读 join 状态已持有 shmem 指针，根 fork 编号从它读 */
+  void *             join_alloc;
 };
 
 fd_accdb_ro_ffi_t *
@@ -42,6 +43,7 @@ fd_accdb_ro_ffi_join( void * accdb_shmem_obj,
   if( FD_UNLIKELY( !ctx ) ) { free( join_alloc ); return NULL; }
 
   ctx->accdb      = accdb;
+  ctx->shmem      = shmem;
   ctx->join_alloc = join_alloc;
   return ctx;
 }
@@ -70,6 +72,14 @@ fd_accdb_ro_ffi_fork_gen( fd_accdb_ro_ffi_t * ctx,
   if( FD_UNLIKELY( !ctx ) ) return 0U;
   fd_accdb_fork_id_t fork = { .val = fork_id };
   return fd_accdb_fork_gen( ctx->accdb, fork );
+}
+
+ushort
+fd_accdb_ro_ffi_root_fork( fd_accdb_ro_ffi_t * ctx ) {
+  if( FD_UNLIKELY( !ctx ) ) return USHORT_MAX;
+  /* 前移先发布新的 root_fork_id、再释放旧根槽位（见 fd_accdb_advance_root），
+     因此这里读到的编号配一次 fd_accdb_ro_ffi_fork_gen 就能当读取坐标用。 */
+  return (ushort)__atomic_load_n( &ctx->shmem->root_fork_id.val, __ATOMIC_ACQUIRE );
 }
 
 void
