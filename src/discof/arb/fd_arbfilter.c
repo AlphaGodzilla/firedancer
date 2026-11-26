@@ -33,10 +33,10 @@ FD_STATIC_ASSERT( offsetof(fd_arbfilter_prog_t,pfx_off)==32UL, prog_pfx_off );
 FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,prog    )==    32UL, shmem_prog      );
 FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,pfx_cnt )==  4640UL, shmem_pfx_cnt   );
 FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,pfx     )==  4648UL, shmem_pfx       );
-FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,acct_mask)== 53800UL, shmem_acct_mask );
-FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,acct    )== 53816UL, shmem_acct      );
-FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,stat_prog)==121400UL, shmem_stat_prog );
-FD_STATIC_ASSERT( sizeof(fd_arbfilter_shmem_t)==121480UL,             shmem_layout    );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,acct_mask)== 102952UL, shmem_acct_mask );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,acct    )== 102968UL, shmem_acct      );
+FD_STATIC_ASSERT( offsetof(fd_arbfilter_shmem_t,stat_prog)==170552UL, shmem_stat_prog );
+FD_STATIC_ASSERT( sizeof(fd_arbfilter_shmem_t)==170632UL,             shmem_layout    );
 
 /* arbfilter_acct_insert 把 key 放进热账户表，重复的 key 只存一份。返回 1 表示
    占用了新槽，0 表示 key 已经在表里。槽数不小于待插入 key 上限时循环一定能

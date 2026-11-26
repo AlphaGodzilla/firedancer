@@ -129,8 +129,8 @@ test_new_join( void * mem ) {
   FD_TEST( sizeof(fd_arbfilter_ent_t )==33UL );
   FD_TEST( sizeof(fd_arbfilter_prog_t)==36UL );
   FD_TEST( sizeof(fd_arbfilter_rule_t)==41UL );
-  FD_TEST( sizeof(fd_arbfilter_prog_ent_t)==584UL );
-  FD_TEST( sizeof(fd_arbfilter_shmem_t)==121480UL );
+  FD_TEST( sizeof(fd_arbfilter_prog_ent_t)==1128UL );
+  FD_TEST( sizeof(fd_arbfilter_shmem_t)==170632UL );
 }
 
 static void
@@ -1259,13 +1259,13 @@ bench_collect( void * mem ) {
 }
 
 /* bench_pfx 量「命中程序的规则扫描」这一项的代价：同一个程序挂 n 条规则，
-   指令数据只在最后一条命中（最坏情况必须扫完整个窗口），n 取 1 / 8 / 32；
+   指令数据只在最后一条命中（最坏情况必须扫完整个窗口），n 取 1 / 8 / 32 / 64；
    另配一条全不命中的形状（扫满窗口后返回 0）。每形状多轮取最小值，同时报
    每次查询与每条规则的纳秒。
 
-   把 FD_ARBFILTER_PFX_PER_PROG_MAX 从 8 抬到 32 之后，这是唯一变贵的热路径：
-   扫描窗口 8 条 = 192 字节、32 条 = 768 字节，两者都落在 L1 内，因此代价应
-   接近线性而不是跳变。改这个上限时必须重跑本基准。 */
+   把 FD_ARBFILTER_PFX_PER_PROG_MAX 抬到 32、再抬到 64 之后，这是唯一变贵的热
+   路径：扫描窗口 8 条 = 192 字节、32 条 = 768 字节、64 条 = 1536 字节，都在
+   L1 内，代价因此接近线性而不是跳变。改这个上限时必须重跑本基准。 */
 
 static void
 bench_pfx( void * mem ) {
@@ -1274,10 +1274,10 @@ bench_pfx( void * mem ) {
   fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
   FD_TEST( f );
 
-  ulong        counts[ 3UL ] = { 1UL, 8UL, FD_ARBFILTER_PFX_PER_PROG_MAX };
+  ulong        counts[ 4UL ] = { 1UL, 8UL, 32UL, FD_ARBFILTER_PFX_PER_PROG_MAX };
   volatile ulong sink = 0UL;
 
-  for( ulong c=0UL; c<3UL; c++ ) {
+  for( ulong c=0UL; c<4UL; c++ ) {
     ulong n = counts[ c ];
 
     uchar key[ 32UL ];
