@@ -1,6 +1,8 @@
 #ifndef HEADER_fd_src_discof_arb_fd_arbnotify_h
 #define HEADER_fd_src_discof_arb_fd_arbnotify_h
 
+#include <stddef.h> /* offsetof：头部字段的编译期偏移断言 */
+
 #include "fd_arbfilter.h"
 
 /* fd_arbnotify_t 是「命中通知环」上的定长记录。
@@ -135,6 +137,26 @@ typedef struct fd_arbnotify fd_arbnotify_t;
 FD_STATIC_ASSERT( sizeof(fd_arbfilter_rule_t)==41UL,  arbnotify_rule_layout );
 FD_STATIC_ASSERT( sizeof(fd_arbfilter_hit_t)==4UL,    arbnotify_hit_layout );
 FD_STATIC_ASSERT( sizeof(fd_arbnotify_t)==2800UL,     arbnotify_layout );
+
+/* 尺寸断言挡不住「同宽字段互换」：把 key_cnt 与 hit_cnt 对调、或把
+   accdb_generation 与 accdb_fork_id 对调，sizeof 与尾部各区起点都不变，只有
+   字段语义变了。crates/fd 的 offset_of! 断言只钉了 sig / keys / indices /
+   hits / rules 五个锚点，同样漏掉头部。因此这里逐字段钉住头部字节偏移，两侧
+   的对应断言在 crates/fd/src/layout.rs 的 record_field_offsets。 */
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,order_key       )== 16UL, arbnotify_order_key );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,accdb_generation)== 24UL, arbnotify_generation );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,accdb_fork_id   )== 28UL, arbnotify_fork_id );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,matched         )== 30UL, arbnotify_matched );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,key_cnt         )== 32UL, arbnotify_key_cnt );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,rule_cnt        )== 33UL, arbnotify_rule_cnt );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,hit_cnt         )== 34UL, arbnotify_hit_cnt );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,idx_cnt         )== 35UL, arbnotify_idx_cnt );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,flags           )== 36UL, arbnotify_flags );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,sig             )== 40UL, arbnotify_sig );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,keys            )==104UL, arbnotify_keys );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,indices         )==2152UL, arbnotify_indices );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,hits            )==2408UL, arbnotify_hits );
+FD_STATIC_ASSERT( offsetof(fd_arbnotify_t,rules           )==2472UL, arbnotify_rules );
 
 /* FD_ARBNOTIFY_LINK_LE / FD_ARBNOTIFY_LINK_RP 是两个执行 tile 各自的出链
    路名：leader 路径的 execle tile 发布到前者，replay 路径的 execrp tile
