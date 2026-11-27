@@ -461,7 +461,7 @@ arb_accdb_leave( config_t *       config,
    输出是逐行的 key=value，字段顺序固定，便于脚本解析：
 
      filter   file=<wksp> offset=<n> size=<n>
-     link     name=arb_notify kind_id=0 rec_sz=2544 mcache_file=.. mcache_offset=..
+     link     name=arb_notify kind_id=0 rec_sz=2800 mcache_file=.. mcache_offset=..
               dcache_file=.. dcache_offset=..
      banks    file=<wksp> offset=<n>
      accdb    file=<wksp> offset=<n>
@@ -715,23 +715,32 @@ arb_watch_ring_add( fd_topo_t *        topo,
   }
 }
 
-/* arb_watch_print 打印一条记录里的第 key_idx 个账户；--keys-only 时不读账户
-   数据。账户从记录自带的 fork 读，因此读到的是那笔交易执行时看到的那条链上
-   的账户。 */
+/* arb_watch_rule_txt 把实例的规则归属打成文本：none 表示来自热账户表。 */
+
+static void
+arb_watch_rule_txt( char  txt[ static 16UL ],
+                    ulong rule_idx ) {
+  if( rule_idx==(ulong)FD_ARBFILTER_KEY_RULE_NONE ) fd_cstr_printf( txt, 16UL, NULL, "none" );
+  else                                             fd_cstr_printf( txt, 16UL, NULL, "%lu", rule_idx );
+}
+
+/* arb_watch_print 打印一条实例里的第 at 个账户；--keys-only 时不读账户数据。
+   账户从记录自带的 fork 读，因此读到的是那笔交易执行时看到的那条链上的账户。 */
 
 static void
 arb_watch_print( arb_accdb_ro_t *       ro,
                  fd_arbnotify_t const * rec,
-                 ulong                  key_idx ) {
+                 fd_arbfilter_hit_t const * hit,
+                 ulong                  hit_idx,
+                 ulong                  at ) {
+  ulong key_idx = (ulong)rec->indices[ (ulong)hit->idx_off + at ];
   FD_BASE58_ENCODE_32_BYTES( rec->keys[ key_idx ], key_b58 );
   /* 归属：rule 下标指向同一行打印的 rules=，none 表示来自热账户表。 */
-  ulong rule_idx = (ulong)rec->key_rule[ key_idx ];
-  char  rule_txt[ 16UL ];
-  if( rule_idx==(ulong)FD_ARBFILTER_KEY_RULE_NONE ) fd_cstr_printf( rule_txt, sizeof(rule_txt), NULL, "none" );
-  else                                            fd_cstr_printf( rule_txt, sizeof(rule_txt), NULL, "%lu", rule_idx );
-  printf( "  account slot=%lu order=%lu bank=%lu fork=%u bits=0x%x rule=%s key=%s",
+  char rule_txt[ 16UL ];
+  arb_watch_rule_txt( rule_txt, (ulong)hit->rule_idx );
+  printf( "  account slot=%lu order=%lu bank=%lu fork=%u bits=0x%x hit=%lu rule=%s key=%s",
           rec->slot, rec->order_key, rec->bank_seq, (uint)rec->accdb_fork_id,
-          (uint)rec->matched, rule_txt, key_b58 );
+          (uint)rec->matched, hit_idx, rule_txt, key_b58 );
   if( arb_watch_keys_only ) { printf( "\n" ); return; }
 
   fd_accdb_fork_id_t fork_id = { .val = rec->accdb_fork_id };
@@ -806,9 +815,11 @@ arb_watch( config_t * config ) {
         uint gen_now = fd_accdb_fork_gen( ro.accdb, (fd_accdb_fork_id_t){ .val = rec->accdb_fork_id } );
         if( FD_UNLIKELY( !gen_now || gen_now!=rec->accdb_generation ) ) { unverified++; continue; }
 
-        /* key_cnt 来自共享内存：按记录容量截断，避免读到其它版本写下的
-           越界条数。 */
+        /* 三张表的条数都来自共享内存：按记录容量截断，避免读到其它版本写下的
+           越界条数。实例的索引段再按 idx_cnt 截断一次。 */
         ulong key_cnt = fd_ulong_min( (ulong)rec->key_cnt, (ulong)FD_ARBNOTIFY_KEY_MAX );
+        ulong idx_cnt = fd_ulong_min( (ulong)rec->idx_cnt, (ulong)FD_ARBNOTIFY_IDX_MAX );
+        ulong hit_cnt = fd_ulong_min( (ulong)rec->hit_cnt, (ulong)FD_ARBNOTIFY_HIT_MAX );
 
         /* 一条记录就是一笔交易的完整结果：先打一行头部（命中的位掩码、
            命中的 (程序, 指令前缀) 规则与规则条数），再逐个打印账户。
@@ -816,9 +827,9 @@ arb_watch( config_t * config ) {
            规则为空说明这笔交易是靠热账户表命中的，没有程序与前缀；前缀打
            成十六进制，`any` 表示该程序没配前缀（任何指令都算命中）。 */
         ulong rule_cnt = fd_ulong_min( (ulong)rec->rule_cnt, (ulong)FD_ARBNOTIFY_RULE_MAX );
-        printf( "slot=%lu order=%lu bank=%lu fork=%u bits=0x%x keys=%lu rules=",
+        printf( "slot=%lu order=%lu bank=%lu fork=%u bits=0x%x keys=%lu hits=%lu rules=",
                 rec->slot, rec->order_key, rec->bank_seq,
-                (uint)rec->accdb_fork_id, (uint)rec->matched, key_cnt );
+                (uint)rec->accdb_fork_id, (uint)rec->matched, key_cnt, hit_cnt );
         if( FD_UNLIKELY( !rule_cnt ) ) printf( "none" );
         for( ulong r=0UL; r<rule_cnt; r++ ) {
           fd_arbfilter_rule_t const * rule = &rec->rules[ r ];
@@ -830,7 +841,17 @@ arb_watch( config_t * config ) {
         if( FD_UNLIKELY( rec->flags & FD_ARBNOTIFY_FLAG_TRUNCATED ) ) printf( " truncated" );
         printf( "\n" );
 
-        for( ulong k=0UL; k<key_cnt; k++ ) arb_watch_print( &ro, rec, k );
+        /* 逐条实例打印：每次命中指令一组账户，共享账户在同一个账户表里只出现
+           一次。索引段越界时按有效区截断——记录可能来自别的构建。 */
+        for( ulong h=0UL; h<hit_cnt; h++ ) {
+          fd_arbfilter_hit_t const * hit = &rec->hits[ h ];
+          ulong off = fd_ulong_min( (ulong)hit->idx_off, idx_cnt );
+          ulong len = fd_ulong_min( (ulong)hit->idx_len, idx_cnt-off );
+          char  rule_txt[ 16UL ];
+          arb_watch_rule_txt( rule_txt, (ulong)hit->rule_idx );
+          printf( "  hit=%lu rule=%s accounts=%lu\n", h, rule_txt, len );
+          for( ulong a=0UL; a<len; a++ ) arb_watch_print( &ro, rec, hit, h, a );
+        }
         records++;
         got = 1;
 

@@ -413,15 +413,18 @@ handle_microblock( fd_execle_tile_t *  ctx,
 
     /* 与 replay 路径一致：提交后判定这笔交易。先按指令轨迹匹配
        program + instruction_prefix（顶层指令与 CPI 内嵌指令都在轨迹里），
-       没有命中再退回热账户表。命中时把「这笔交易会被提交的全部账户」与命中的
-       (程序, 前缀) 规则发布到 arb_notify 环；一条记录装得下一笔交易的全部
-       账户，不再分片。未命中路径只有一次原子加；该环没有消费者，stem 不为
+       没有命中再退回热账户表。命中时按**指令实例**发布账户（每条命中指令一组，
+       实例表记下规则与账户引用段），热账户表命中时是一条实例带全部会被提交的账户；
+       一条记录装得下一笔交易的全部账户，不再分片。未命中路径只有一次原子加；该环没有消费者，stem 不为
        它建立流控，发布不会阻塞本 tile。 */
     fd_arbfilter_rule_t arb_rules   [ FD_ARBNOTIFY_RULE_MAX ];
+    fd_arbfilter_hit_t  arb_hits    [ FD_ARBNOTIFY_HIT_MAX  ];
     uchar               arb_keys    [ FD_ARBNOTIFY_KEY_MAX ][ 32UL ];
-    uchar               arb_key_rule[ FD_ARBNOTIFY_KEY_MAX ]; /* keys[i] 属于哪条规则 */
+    uchar               arb_indices [ FD_ARBNOTIFY_IDX_MAX  ]; /* 各实例的账户引用 */
     ulong               arb_rule_cnt = 0UL;
     ulong               arb_key_cnt  = 0UL;
+    ulong               arb_hit_cnt  = 0UL;
+    ulong               arb_idx_cnt  = 0UL;
     int                 arb_keys_trunc = 0;
     ulong               arb_matched  = fd_arbfilter_collect(
         ctx->arbfilter,
@@ -434,7 +437,9 @@ handle_microblock( fd_execle_tile_t *  ctx,
         (ulong)txn_out->instr_trace.cnt,
         txn_out->instr_trace.overflow,
         arb_rules, &arb_rule_cnt, FD_ARBNOTIFY_RULE_MAX,
-        arb_keys,  arb_key_rule, &arb_key_cnt, FD_ARBNOTIFY_KEY_MAX,
+        arb_keys,    &arb_key_cnt, FD_ARBNOTIFY_KEY_MAX,
+        arb_indices, &arb_idx_cnt, FD_ARBNOTIFY_IDX_MAX,
+        arb_hits,    &arb_hit_cnt, FD_ARBNOTIFY_HIT_MAX,
         &arb_keys_trunc );
 
     if( FD_UNLIKELY( txn_out->instr_trace.overflow ) )
@@ -466,7 +471,9 @@ handle_microblock( fd_execle_tile_t *  ctx,
             fd_accdb_fork_gen( ctx->accdb, bank->accdb_fork_id ),
             (ushort)arb_matched,
             arb_sig,
-            (uchar const *)arb_keys, arb_key_rule, arb_key_cnt,
+            (uchar const *)arb_keys, arb_key_cnt,
+            arb_indices, arb_idx_cnt,
+            arb_hits, arb_hit_cnt,
             arb_rules, arb_rule_cnt,
             arb_keys_trunc );
 

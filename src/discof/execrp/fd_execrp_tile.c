@@ -248,17 +248,20 @@ publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
 
   /* 用 arbfilter 判定这笔已执行完的交易。判定本身只读配置表：先按指令轨迹
      匹配 program + instruction_prefix（顶层指令与 CPI 内嵌指令都在轨迹里），
-     没有命中再退回热账户表。命中的账户列表由 arbfilter 决定：程序规则命中时是
-     该规则位图选中的账户（指令内的账户序号经轨迹映射到交易账户表），热账户表
-     命中时是这笔交易会被提交的全部账户；两种情况都随 (程序, 前缀) 规则一起发布
-     到 arb_notify 环——一条记录装得下全部账户（不超过 MAX_TX_ACCOUNT_LOCKS），
-     不再分片。未命中路径因此只有一次原子加。发布环没有消费者，stem 不为其建立
-     流控，发布不会阻塞本 tile。 */
+     没有命中再退回热账户表。命中的账户按**指令实例**发布：每命中一条指令就带出
+     它位图选中的账户（指令内的账户序号经轨迹映射到交易账户表），实例表记下「哪条
+     规则 + 在索引表里占的哪一段」；热账户表命中时是一条实例，带这笔交易会被提交的
+     全部账户。一条记录装得下全部账户（不超过 MAX_TX_ACCOUNT_LOCKS），不再分片。
+     未命中路径因此只有一次原子加。发布环没有消费者，stem 不为其建立流控，发布不会
+     阻塞本 tile。 */
   fd_arbfilter_rule_t arb_rules   [ FD_ARBNOTIFY_RULE_MAX ];
+  fd_arbfilter_hit_t  arb_hits    [ FD_ARBNOTIFY_HIT_MAX  ];
   uchar               arb_keys    [ FD_ARBNOTIFY_KEY_MAX ][ 32UL ];
-  uchar               arb_key_rule[ FD_ARBNOTIFY_KEY_MAX ]; /* keys[i] 属于哪条规则 */
+  uchar               arb_indices [ FD_ARBNOTIFY_IDX_MAX  ]; /* 各实例的账户引用 */
   ulong               arb_rule_cnt = 0UL;
   ulong               arb_key_cnt  = 0UL;
+  ulong               arb_hit_cnt  = 0UL;
+  ulong               arb_idx_cnt  = 0UL;
   int                 arb_keys_trunc = 0;
   ulong               matched      = fd_arbfilter_collect(
       ctx->arbfilter,
@@ -271,7 +274,9 @@ publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
       (ulong)ctx->txn_out.instr_trace.cnt,
       ctx->txn_out.instr_trace.overflow,
       arb_rules, &arb_rule_cnt, FD_ARBNOTIFY_RULE_MAX,
-      arb_keys,  arb_key_rule, &arb_key_cnt, FD_ARBNOTIFY_KEY_MAX,
+      arb_keys,    &arb_key_cnt, FD_ARBNOTIFY_KEY_MAX,
+      arb_indices, &arb_idx_cnt, FD_ARBNOTIFY_IDX_MAX,
+      arb_hits,    &arb_hit_cnt, FD_ARBNOTIFY_HIT_MAX,
       &arb_keys_trunc );
 
   if( FD_UNLIKELY( ctx->txn_out.instr_trace.overflow ) )
@@ -303,7 +308,9 @@ publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
           fd_accdb_fork_gen( ctx->accdb, ctx->bank->accdb_fork_id ),
           (ushort)matched,
           arb_sig,
-          (uchar const *)arb_keys, arb_key_rule, arb_key_cnt,
+          (uchar const *)arb_keys, arb_key_cnt,
+          arb_indices, arb_idx_cnt,
+          arb_hits, arb_hit_cnt,
           arb_rules, arb_rule_cnt,
           arb_keys_trunc );
 

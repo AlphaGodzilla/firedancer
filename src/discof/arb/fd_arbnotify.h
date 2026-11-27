@@ -8,15 +8,25 @@
    执行 tile 在交易提交后用 fd_arbfilter_collect 判定这笔交易命中了什么：
    命中规则是「程序 + 指令前缀」（指令轨迹里某条指令的 program 与该程序
    配置的前缀都命中），或者退一步「热池账户出现在会被提交的账户里」。命中
-   之后，记录带上**要关注的账户**（最多 FD_ARBNOTIFY_KEY_MAX 个）、每个账户
-   归属的规则下标、命中的 (程序, 前缀) 规则，以及这笔交易所属的账户库 fork
-   坐标，发布到一条没有消费者的 link。外部程序映射该 link 的 mcache/dcache，
-   用记录里的 key 从 accdb 的只读映射直接读账户数据，不必经过验证器内部的
-   任何 tile。
+   之后，记录带上三层账户信息（形状照抄 Solana Message）、命中的 (程序, 前缀)
+   规则，以及这笔交易所属的账户库 fork 坐标，发布到一条没有消费者的 link。外部
+   程序映射该 link 的 mcache/dcache，用记录里的 key 从 accdb 的只读映射直接读账
+   户数据，不必经过验证器内部的任何 tile。
 
-   账户列表的口径由命中路径决定：程序规则命中时是该规则 u64 位图选中的那几个
-   账户（bit i = 这条指令的第 i 个账户，只读、未被改动的也算，配它的人就是要
-   它）；热账户表命中时是这笔交易所有会被提交进 bank 的账户。
+   三层账户信息是：
+
+     account_keys[]  交易级去重账户表（最多 FD_ARBNOTIFY_KEY_MAX 个）
+     indices[]       各实例的 1 字节引用拼在一起，每个字节是 account_keys 的下标
+     hits[]          指令实例表：哪条规则 + 在 indices 里占的哪一段
+
+   为什么必须分实例：同一个 program+prefix 可以被一笔交易里的多条指令调用、各自
+   的账户不同（pump_amm 一笔交易两次 swap 打两个池）。只发布账户并集的话「哪几个
+   账户属于第一次调用」就丢了，消费侧只能靠「键数多于位号数」去猜第二只池，猜错
+   就刷新错池——而错池的价格看起来完全正常。
+
+   账户表的口径由命中路径决定：程序规则命中时是各实例位图选中账户的并集（bit i =
+   这条指令的第 i 个账户，只读、未被改动的也算，配它的人就是要它）；热账户表命中
+   时是这笔交易所有会被提交进 bank 的账户，此时只有一条实例、归属为 NONE。
 
    环是不可靠的：没有消费者就没有流控，生产者不会因为读者跟不上而阻塞，
    读者落后时只能跳过陈旧记录（见 `arb watch`）。 */
@@ -29,7 +39,7 @@
    查找表，账户数会上涨）一旦超过记录宽度，构建就会在这里失败，而不是让读者
    静默少一批账户。修法是把 FD_ARBNOTIFY_KEY_MAX 加到 >= MAX_TX_ACCOUNT_LOCKS、
    同步记录尺寸与 FD_ARBFILTER_MAGIC、并更新 crates/fd 的同名常量（dcache 每
-   条记录占 128 字节对齐后的槽，2560 B/64 账户是当前的取值）。
+   条记录占 128 字节对齐后的槽，2816 B/64 账户是当前的取值）。
 
    发布侧仍保留截断保护与 FD_ARBNOTIFY_FLAG_TRUNCATED 位：调用方给的缓冲比记录
    窄（单测与将来更宽的账户表）时按截断处理，不会写越界。 */
@@ -43,14 +53,33 @@ FD_STATIC_ASSERT( FD_ARBNOTIFY_KEY_MAX>=MAX_TX_ACCOUNT_LOCKS, notify_covers_txn_
 
 #define FD_ARBNOTIFY_RULE_MAX FD_ARBFILTER_RULE_MAX
 
-/* FD_ARBNOTIFY_FLAG_TRUNCATED 表示有信息没装进这条记录：账户列表被截断、
-   规则列表被截断，或者某条命中规则没记下来导致它的账户只能标 NONE 归属。
-   记录不拆分，读者把这一位置位当成「这条通知可能不全」处理。 */
+/* FD_ARBNOTIFY_IDX_MAX 是索引表的总条数：所有实例的账户引用拼在一起。每条实例
+   在表里占 [idx_off, idx_off+idx_len)，上限由 FD_ARBNOTIFY_HIT_MAX 条实例各选
+   位图盯住的账户数决定（真实规则选 1..16 个，16 条实例满额约 112 条），256 留了
+   两倍余量。
+
+   引用与实例里的 idx_off / idx_len 都是 uchar，因此引用条数与单条实例的账户数都
+   不会超过 255；账户表下标同理由 uchar 承载，FD_ARBNOTIFY_KEY_MAX 必须 <= 256。 */
+
+/* 索引表 256 格，但 idx_cnt 是 uchar，因此实际可用 255 条引用；最后一格是容量冗
+   余，随结构 8 字节对齐一起吃掉（fill 按 255 截断并置 TRUNCATED）。 */
+#define FD_ARBNOTIFY_IDX_MAX (256UL)
+FD_STATIC_ASSERT( FD_ARBNOTIFY_KEY_MAX<=256UL, notify_keys_fit_a_byte_index );
+
+/* FD_ARBNOTIFY_HIT_MAX 是一条记录最多携带的「指令实例」条数。一次实例 = 交易里
+   一条被执行、且 (程序, 前缀) 命中的指令；同一条规则被两条指令调用就是两条实例。
+   取 16 是容量取舍不是语义边界：装不下时多出来的实例丢掉并置 TRUNCATED。 */
+
+#define FD_ARBNOTIFY_HIT_MAX (16UL)
+
+/* FD_ARBNOTIFY_FLAG_TRUNCATED 表示有信息没装进这条记录：账户表、索引表、实例表
+   或规则表被截断，或者某条命中规则没记下来导致它的实例只能标 NONE 归属。记录不拆
+   分，读者把这一位置位当成「这条通知可能不全」处理。 */
 
 #define FD_ARBNOTIFY_FLAG_TRUNCATED (0x1U)
 
-/* key_rule[] 里的哨兵值是 FD_ARBFILTER_KEY_RULE_NONE（定义在
-   fd_arbfilter.h，与 fd_arbfilter_collect 的返回值同一套语义）：该账户来自
+/* hits[].rule_idx 里的哨兵值是 FD_ARBFILTER_KEY_RULE_NONE（定义在
+   fd_arbfilter.h，与 fd_arbfilter_collect 的返回值同一套语义）：这条实例来自
    热账户表，或者调用方没有提供归属信息。 */
 
 struct fd_arbnotify {
@@ -62,12 +91,15 @@ struct fd_arbnotify {
   ushort matched;          /* FD_ARBFILTER_BIT_* 位掩码，含只读命中 */
   uchar  key_cnt;          /* keys[] 中有效条数，已去重 */
   uchar  rule_cnt;         /* rules[] 中有效条数 */
+  uchar  hit_cnt;          /* hits[] 中有效条数（一条 = 一次指令实例） */
+  uchar  idx_cnt;          /* indices[] 中有效条数 */
   uchar  flags;            /* FD_ARBNOTIFY_FLAG_* */
-  uchar  _pad;
+  uchar  _pad[ 3 ];
   uchar  sig[ 64 ];        /* 交易签名，供外部程序对账 */
-  uchar  keys[ FD_ARBNOTIFY_KEY_MAX ][ 32 ];   /* 要关注的账户（口径见文件头） */
-  uchar  key_rule[ FD_ARBNOTIFY_KEY_MAX ];     /* keys[i] 属于 rules[key_rule[i]]，NONE=热账户表 */
-  fd_arbfilter_rule_t rules[ FD_ARBNOTIFY_RULE_MAX ]; /* 命中的 (程序, 指令前缀) */
+  uchar  keys[ FD_ARBNOTIFY_KEY_MAX ][ 32 ];   /* 交易级去重账户表（口径见文件头） */
+  uchar  indices[ FD_ARBNOTIFY_IDX_MAX ];      /* 各实例的 1 字节账户引用，已拼在一起 */
+  fd_arbfilter_hit_t  hits [ FD_ARBNOTIFY_HIT_MAX  ]; /* 指令实例表：规则 + 引用段起止 */
+  fd_arbfilter_rule_t rules[ FD_ARBNOTIFY_RULE_MAX ]; /* 命中的 (程序, 指令前缀)，按前缀去重 */
 };
 
 typedef struct fd_arbnotify fd_arbnotify_t;
@@ -75,14 +107,16 @@ typedef struct fd_arbnotify fd_arbnotify_t;
 /* 记录的定长决定了 link 的 mtu：mtu 必须直接取 sizeof(fd_arbnotify_t)，
    禁止在拓扑里另写数字。
 
-   尺寸是 36（定长字段，含 4 字节对齐填充）+ 64（sig）+ 64*32（账户）
-   + 64*1（每个账户的规则归属）+ 8*41（规则：32 字节程序 + 1 字节长度 +
-   8 字节前缀）= 2540，按 8 字节对齐到 2544。dcache 的槽按 128 字节对齐，
-   FD_DCACHE_SLOT_FOOTPRINT( 2544 ) == 2560，因此每条记录在 dcache 里占
-   2560 字节（归属信息正好用掉了旧记录的槽内空隙，环内存不因此增加）：比 376 字节的旧记录大一个
-   量级，环深 1024 时一条 link 约 2.5 MiB。这一份内存换来的是「一条记录就是
-   一笔交易的完整结果」——不再有 part/more 分片，读者不需要拼合与丢弃半条
-   通知。
+   尺寸是 40（定长字段，含 3 字节对齐填充）+ 64（sig）+ 64*32（账户表）
+   + 256（引用表）+ 16*4（实例表）+ 8*41（规则：32 字节程序 + 1 字节长度 +
+   8 字节前缀）= 2800，已是 8 字节对齐。dcache 的槽按 128 字节对齐，
+   FD_DCACHE_SLOT_FOOTPRINT( 2800 ) == 2816，因此每条记录在 dcache 里占
+   2816 字节，环深 1024 时一条 link 约 2.75 MiB。这一份内存换来的是「一条
+   记录就是一笔交易的完整结算」——不再有 part/more 分片，读者不需要拼合与
+   丢弃半条通知，也能分辨「同一条规则被两条指令调用」这种形状。
+
+   与旧记录（2544 字节、keys[] + key_rule[] + rules[]）相比多出 256 字节，
+   换来的是实例表：旧记录只能表达一条规则一份账户并集，实例边界靠读者猜。
 
    order_key 是跨环恢复顺序的键：冲突的交易由调度器串行执行，但可能落在不同
    execrp tile 的环里，读者按环轮询会把它们的观察顺序打乱，用 (slot, order_key)
@@ -99,7 +133,8 @@ typedef struct fd_arbnotify fd_arbnotify_t;
    定长裸布局，尺寸不一致时字段偏移全部失效。 */
 
 FD_STATIC_ASSERT( sizeof(fd_arbfilter_rule_t)==41UL,  arbnotify_rule_layout );
-FD_STATIC_ASSERT( sizeof(fd_arbnotify_t)==2544UL,     arbnotify_layout );
+FD_STATIC_ASSERT( sizeof(fd_arbfilter_hit_t)==4UL,    arbnotify_hit_layout );
+FD_STATIC_ASSERT( sizeof(fd_arbnotify_t)==2800UL,     arbnotify_layout );
 
 /* FD_ARBNOTIFY_LINK_LE / FD_ARBNOTIFY_LINK_RP 是两个执行 tile 各自的出链
    路名：leader 路径的 execle tile 发布到前者，replay 路径的 execrp tile
@@ -115,31 +150,32 @@ FD_PROTOTYPES_BEGIN
 
 /* fd_arbnotify_fill 把一条记录写进 rec 并返回 rec。
 
-   rec 由调用方从 dcache 取，chunk 已经按 fd_arbnotify_t 对齐。fill 先把
-   整条记录清零，再写各字段、keys[0..key_cnt) 与 rules[0..rule_cnt)，尾部未
-   用到的 key 槽、规则槽与填充字节因此都是确定的 0。
+   rec 由调用方从 dcache 取，chunk 已经按 fd_arbnotify_t 对齐。fill 先把整条记录
+   清零，再写各字段与四张表（账户表、引用表、实例表、规则表），尾部未用到的槽与填
+   充字节因此都是确定的 0。
 
-   key_cnt 超过 FD_ARBNOTIFY_KEY_MAX、或 rule_cnt 超过
-   FD_ARBNOTIFY_RULE_MAX 时只写前面的部分，并把 flags 的
-   FD_ARBNOTIFY_FLAG_TRUNCATED 置位：账户列表是下游要读的那批账户，丢掉一个
-   就等于漏读一个账户，因此这个位必须能被读者看到。正常路径上两者都不会溢出
-   ——热账户路径的账户数不会超过 MAX_TX_ACCOUNT_LOCKS，程序规则路径更少（一条
-   指令的账户数上限），规则数受程序表里配了规则的程序数约束。
+   四张表的条数（key_cnt / idx_cnt / hit_cnt / rule_cnt）任一超过对应容量时只写前
+   面的部分，并把 flags 的 FD_ARBNOTIFY_FLAG_TRUNCATED 置位：账户表是下游要读的
+   那批账户、实例表是它的分组，丢掉任何一个都会让读者少读一个账户或错解一次调用，
+   因此这个位必须能被看到。正常路径上都不会溢出——热账户路径的账户数不超过
+   MAX_TX_ACCOUNT_LOCKS，程序规则路径更少；实例数受一条交易里命中指令数约束；规则
+   数受程序表里配了规则的程序数约束。
 
-   truncated 由调用方给出，表示账户列表在过滤器判定阶段就已被截断（要发布的
-   账户多于一条记录的容量）。它与上面两种「传进来的条数超容量」等价，
-   一并落到同一个 TRUNCATED 位上。
+   实例的 idx_off / idx_len 按 idx_cnt 截断，rule_idx 落在规则表之外（>= rule_cnt）
+   时按 FD_ARBFILTER_KEY_RULE_NONE 写：读者据此得到「这条实例没有归属」，而不是顺着
+   无效下标去解 rules[]。实例表按 (程序, 前缀) 去重是**发布侧的责任**（见
+   fd_arbfilter_collect）：读者会把 rule_idx 当成重建后规则表的下标，写侧留重复条目会
+   让它静默指到相邻规则。
 
-   key_rule 与 keys 一一对应（keys[i] 是 rules[key_rule[i]] 选出来的，
-   FD_ARBFILTER_KEY_RULE_NONE 表示来自热账户表）。为 NULL 时全部写 NONE；
-   值落到规则列表之外（>= rule_cnt）也按 NONE 写，避免读者顺着无效下标去
-   解 rules[]。
+   truncated 由调用方给出，表示信息在过滤器判定阶段就已被截断（要发布的账户/实例/规
+   则多于调用方缓冲的容量）。它与上面几种「传进来的条数超容量」等价，一并落到同一个
+   TRUNCATED 位上。
 
-   sig 指向 64 字节签名，为 NULL 时签名区写全 0（交易没有签名）。keys 是扁平
-   的账户字节串（每条 32 字节，与 fd_arbfilter_collect 的 keys 出参同一写法），
-   为 NULL 时按 key_cnt==0 处理，rules 同理。用扁平指针而不是 `uchar (*)[32]`
-   是因为后者在 C2X 之前不允许用「非 const 的数组的数组」实参（GCC 严格构建会
-   以 -Wpedantic 报错）。 */
+   sig 指向 64 字节签名，为 NULL 时签名区写全 0（交易没有签名）。keys 是扁平的账户字
+   节串（每条 32 字节，与 fd_arbfilter_collect 的 keys 出参同一写法），indices 是扁平
+   的 1 字节引用串，hits / rules 是指针数组；任一指针为 NULL 时按对应条数为 0 处理。
+   用扁平指针而不是 `uchar (*)[32]` 是因为后者在 C2X 之前不允许用「非 const 的数组的
+   数组」实参（GCC 严格构建会以 -Wpedantic 报错）。 */
 
 static inline fd_arbnotify_t *
 fd_arbnotify_fill( fd_arbnotify_t *             rec,
@@ -151,8 +187,11 @@ fd_arbnotify_fill( fd_arbnotify_t *             rec,
                    ushort                       matched,
                    uchar const *                sig,
                    uchar const *                keys,      /* key_cnt 条，32 字节步长 */
-                   uchar const *                key_rule,
                    ulong                        key_cnt,
+                   uchar const *                indices,   /* idx_cnt 条，1 字节步长 */
+                   ulong                        idx_cnt,
+                   fd_arbfilter_hit_t const *   hits,
+                   ulong                        hit_cnt,
                    fd_arbfilter_rule_t const *  rules,
                    ulong                        rule_cnt,
                    int                          truncated ) {
@@ -160,9 +199,13 @@ fd_arbnotify_fill( fd_arbnotify_t *             rec,
 
   /* 指针为空时条数按 0 处理（见上方文档）：否则「传 NULL + 非零条数」会被
      误判成截断。 */
-  ulong keys_want  = keys  ? key_cnt  : 0UL;
-  ulong rules_want = rules ? rule_cnt : 0UL;
+  ulong keys_want  = keys    ? key_cnt  : 0UL;
+  ulong idx_want   = indices ? idx_cnt  : 0UL;
+  ulong hit_want   = hits    ? hit_cnt  : 0UL;
+  ulong rules_want = rules   ? rule_cnt : 0UL;
   ulong keys_n  = fd_ulong_min( keys_want,  FD_ARBNOTIFY_KEY_MAX  );
+  ulong idx_n   = fd_ulong_min( idx_want,   FD_ARBNOTIFY_IDX_MAX-1UL ); /* 计数是 uchar */
+  ulong hit_n   = fd_ulong_min( hit_want,   FD_ARBNOTIFY_HIT_MAX  );
   ulong rules_n = fd_ulong_min( rules_want, FD_ARBNOTIFY_RULE_MAX );
 
   rec->slot             = slot;
@@ -177,16 +220,28 @@ fd_arbnotify_fill( fd_arbnotify_t *             rec,
   for( ulong i=0UL; i<keys_n; i++ ) fd_memcpy( rec->keys[ i ], keys + i*32UL, 32UL );
   rec->key_cnt = (uchar)keys_n;
 
-  fd_memset( rec->key_rule, FD_ARBFILTER_KEY_RULE_NONE, sizeof(rec->key_rule) );
-  if( FD_LIKELY( key_rule ) ) for( ulong i=0UL; i<keys_n; i++ ) {
-    uchar idx = key_rule[ i ];
-    if( idx<rules_n ) rec->key_rule[ i ] = idx;
+  for( ulong i=0UL; i<idx_n; i++ ) rec->indices[ i ] = indices[ i ];
+  rec->idx_cnt = (uchar)idx_n;
+
+  for( ulong i=0UL; i<hit_n; i++ ) {
+    fd_arbfilter_hit_t hit = hits[ i ];
+    ulong off = fd_ulong_min( (ulong)hit.idx_off, idx_n );
+    ulong len = fd_ulong_min( (ulong)hit.idx_len, idx_n-off );
+    if( FD_UNLIKELY( (ulong)hit.rule_idx>=rules_n ) ) hit.rule_idx = (uchar)FD_ARBFILTER_KEY_RULE_NONE;
+    hit.idx_off = (uchar)off;
+    hit.idx_len = (uchar)len;
+    hit._pad    = 0U;
+    rec->hits[ i ] = hit;
   }
+  rec->hit_cnt = (uchar)hit_n;
 
   for( ulong i=0UL; i<rules_n; i++ ) rec->rules[ i ] = rules[ i ];
   rec->rule_cnt = (uchar)rules_n;
 
-  if( FD_UNLIKELY( truncated || keys_n!=keys_want || rules_n!=rules_want ) ) rec->flags |= FD_ARBNOTIFY_FLAG_TRUNCATED;
+  if( FD_UNLIKELY( truncated ||
+                   keys_n !=keys_want  || idx_n  !=idx_want ||
+                   hit_n  !=hit_want   || rules_n!=rules_want ) )
+    rec->flags |= FD_ARBNOTIFY_FLAG_TRUNCATED;
 
   return rec;
 }

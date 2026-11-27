@@ -181,8 +181,8 @@ typedef struct {
 } fd_arbfilter_prog_ent_t;
 
 /* fd_arbfilter_rule_t 是一条命中规则：命中的程序 id 与命中的那条指令前缀。
-   命中账户不进这里——它们与「属于哪条规则」的下标一起交给调用方
-   （见 fd_arbnotify_t.key_rule）。 */
+   按 (程序, 前缀) 去重——同一条规则在一笔交易里被两条指令调用时只留一条，
+   两次调用由 fd_arbfilter_hit_t 各记一条实例。 */
 
 typedef struct {
   uchar program[ 32UL ];
@@ -190,9 +190,31 @@ typedef struct {
   uchar pfx[ FD_ARBFILTER_PFX_SZ_MAX ];
 } fd_arbfilter_rule_t;
 
-/* FD_ARBFILTER_KEY_RULE_NONE 是「这个账户不属于任何一条程序规则」的哨兵：
+/* fd_arbfilter_hit_t 是一次「指令实例」在共享账户表里占的那一段。
+
+   形状照抄 Solana Message 的两层间接：CompiledInstruction{ program_id_index,
+   accounts } 在这里换成 { rule_idx, idx_off / idx_len }——rule_idx 指 rules[]
+   （FD_ARBFILTER_KEY_RULE_NONE 表示热账户表路径），idx_off / idx_len 给出一段
+   索引表，其中每个字节是账户表（keys[]）的下标。引用顺序就是位号升序，因此按
+   位号 zip 账户即可还原这条指令的账户布局。
+
+   为什么需要它：一笔交易里同一个 program+prefix 可以被多条指令调用、各自的
+   账户不同（pump_amm 一笔交易两次 swap 打两个池）。只发布账户并集的话「哪几个
+   账户属于第一次调用」就丢了，消费侧只能靠「键数多于位号数」去猜，猜错就会拿
+   另一个池的地址当成本次要看的池。 */
+
+typedef struct {
+  uchar rule_idx; /* 命中 rules[] 的下标，NONE=热账户表路径 */
+  uchar idx_off;  /* 在索引表里的起点 */
+  uchar idx_len;  /* 引用的账户条数 */
+  uchar _pad;
+} fd_arbfilter_hit_t;
+
+FD_STATIC_ASSERT( sizeof(fd_arbfilter_hit_t)==4UL, arbfilter_hit_layout );
+
+/* FD_ARBFILTER_KEY_RULE_NONE 是「这次调用不属于任何一条程序规则」的哨兵：
    它来自热账户表，或者调用方不需要归属信息。合法规则下标是
-   0..FD_ARBFILTER_RULE_MAX-1。记录里的 key_rule[] 用同一个值。 */
+   0..FD_ARBFILTER_RULE_MAX-1。fd_arbfilter_hit_t.rule_idx 用同一个值。 */
 
 #define FD_ARBFILTER_RULE_MAX (8UL)
 #define FD_ARBFILTER_KEY_RULE_NONE (255U)
@@ -369,8 +391,11 @@ arbfilter_rule_push( fd_arbfilter_rule_t *          rules,
   ulong c   = *cnt;
   for( ulong i=0UL; i<c; i++ ) {
     fd_arbfilter_rule_t const * r = &rules[ i ];
+    /* 重复：返回**已有那条**的下标。返回 c（= 现有条数）会给出一个越界下标，调用
+       方照着写进记录后，读者只能把它当成「没有归属」——同一条规则被两条指令命中时
+       就全成了 NONE。 */
     if( FD_UNLIKELY( r->pfx_len==len && fd_memeq( r->program, program, 32UL ) &&
-                     fd_memeq( r->pfx, pfx->pfx, (ulong)len ) ) ) return (uchar)c; /* 重复 */
+                     fd_memeq( r->pfx, pfx->pfx, (ulong)len ) ) ) return (uchar)i;
   }
   if( FD_UNLIKELY( c>=cap ) ) return FD_ARBFILTER_KEY_RULE_NONE;
 
@@ -470,45 +495,80 @@ arbfilter_committable( uchar const * writable,
          ( !acquired || acquired[ i ] );
 }
 
-/* arbfilter_key_take 把交易账户表下标 tx_idx 指向的 key 追加到 keys[0..*cnt)，
-   已收过的跳过。emitted 是「按交易账户下标已收过」的 u64 位图：位图选出的账户
-   与热账户表路径都按交易账户下标定位，因此同一张位图就够用；下标 >=64 时退回
-   逐条比较（acc_cnt 上限当前是 64，这条分支是给账户锁上限抬高后准备的）。
+/* arbfilter_key_take 把交易账户表下标 tx_idx 指向的 key 收进 keys[0..*cnt)，
+   返回它在 keys[] 里的下标；容量用尽时置 *truncated 并返回 ULONG_MAX。
 
-   key_rule 与 keys 一一对应，记「这个账户是被哪条规则选出来的」（规则在
-   rules[] 里的下标，FD_ARBFILTER_KEY_RULE_NONE 表示热账户表路径）。同一账户被
-   多条规则选中时保留第一个选中它的规则——与 keys 的「首次出现为准」一致。
-   key_rule 为 NULL 时不记录归属（纯判定与不需要归属的调用方）。
+   已收过的 key 不重复追加，而是返回它**原来的位置**——索引表要指回账户表，
+   共享账户（程序级配置、mint）在两条实例里必须指到同一格。emitted 是「按交易
+   账户下标已收过」的 u64 位图（位图选出的账户与热账户表路径都按交易账户下标
+   定位，因此同一张位图够用）；命中位图或下标 >=64 时按 32 字节逐条比较定位，
+   上限是 keys_cap 条。 */
 
-   容量用尽时置 *truncated 并丢弃该条：调用方据此在记录上置 TRUNCATED 位。 */
-
-static inline void
+static inline ulong
 arbfilter_key_take( uchar      (* keys)[ 32UL ],
-                    uchar *      key_rule,
                     ulong *      cnt,
                     ulong        cap,
                     int *        truncated,
                     uchar const * accs,
                     ulong        tx_idx,
-                    ulong *      emitted,
-                    uchar        rule_idx ) {
+                    ulong *      emitted ) {
+  uchar const * key = accs + tx_idx*32UL;
+
   if( FD_LIKELY( tx_idx<64UL ) ) {
     ulong mask = 1UL<<tx_idx;
-    if( FD_UNLIKELY( *emitted & mask ) ) return;          /* 已经收过 */
-    if( FD_UNLIKELY( *cnt>=cap ) ) { if( truncated ) *truncated = 1; return; }
-    fd_memcpy( keys[ *cnt ], accs + tx_idx*32UL, 32UL );
-    if( key_rule ) key_rule[ *cnt ] = rule_idx;
-    (*cnt)++;
-    *emitted |= mask;
-    return;
+    if( FD_UNLIKELY( !( *emitted & mask ) ) ) {
+      if( FD_UNLIKELY( *cnt>=cap ) ) { if( truncated ) *truncated = 1; return ULONG_MAX; }
+      fd_memcpy( keys[ *cnt ], key, 32UL );
+      *emitted |= mask;
+      return ( *cnt )++;
+    }
   }
 
-  uchar const * key = accs + tx_idx*32UL;
-  for( ulong i=0UL; i<*cnt; i++ ) if( FD_UNLIKELY( fd_memeq( keys[ i ], key, 32UL ) ) ) return;
-  if( FD_UNLIKELY( *cnt>=cap ) ) { if( truncated ) *truncated = 1; return; }
+  for( ulong i=0UL; i<*cnt; i++ ) if( FD_UNLIKELY( fd_memeq( keys[ i ], key, 32UL ) ) ) return i;
+  if( FD_UNLIKELY( *cnt>=cap ) ) { if( truncated ) *truncated = 1; return ULONG_MAX; }
   fd_memcpy( keys[ *cnt ], key, 32UL );
-  if( key_rule ) key_rule[ *cnt ] = rule_idx;
-  (*cnt)++;
+  return ( *cnt )++;
+}
+
+/* arbfilter_hit_open 在实例表里开一条实例并返回它的下标，返回 ULONG_MAX 表示
+   实例表装不下（已置截断）。 */
+
+static inline ulong
+arbfilter_hit_open( fd_arbfilter_hit_t * hits,
+                    ulong *              hit_n,
+                    ulong                hits_cap,
+                    int *                truncated,
+                    uchar                rule_idx ) {
+  if( FD_UNLIKELY( *hit_n>=hits_cap ) ) { if( truncated ) *truncated = 1; return ULONG_MAX; }
+  fd_arbfilter_hit_t * hit = &hits[ *hit_n ];
+  hit->rule_idx = rule_idx;
+  hit->idx_off  = 0U;
+  hit->idx_len  = 0U;
+  hit->_pad     = 0U;
+  return ( *hit_n )++;
+}
+
+/* arbfilter_index_push 把账户表下标追加进索引表；装不下时置截断并跳过。 */
+
+static inline void
+arbfilter_index_push( uchar * indices,
+                      ulong * idx_n,
+                      ulong   idx_cap,
+                      int *   truncated,
+                      ulong   key_idx ) {
+  if( FD_UNLIKELY( *idx_n>=idx_cap ) ) { if( truncated ) *truncated = 1; return; }
+  indices[ ( *idx_n )++ ] = (uchar)key_idx;
+}
+
+/* arbfilter_hit_close 收尾一条实例：记下它在索引表里占的那一段。 */
+
+static inline void
+arbfilter_hit_close( fd_arbfilter_hit_t * hits,
+                     ulong                hit_at,
+                     ulong                idx_off,
+                     ulong                idx_n ) {
+  hits[ hit_at ].idx_off = (uchar)idx_off;
+  hits[ hit_at ].idx_len = (uchar)( idx_n - idx_off );
 }
 
 /* fd_arbfilter_collect 用过滤器判定一笔已经执行完的交易，返回
@@ -518,7 +578,7 @@ arbfilter_key_take( uchar      (* keys)[ 32UL ],
        rules_cap 条。热账户表命中的交易没有程序与前缀，rules 为空。命中超过
        rules_cap 组时，多出来的规则不记录，它们选中的账户仍进 keys（归属标
        NONE），并置 keys_trunc=1。
-     - keys / key_cnt：要发布的账户，最多 keys_cap 条，按发现顺序去重。口径
+     - keys / key_cnt：要发布去重的账户表，最多 keys_cap 条，按发现顺序去重。口径
        分两条路径：
 
          * program + 前缀命中：只收该规则 u64 位图选中的账户——bit i 指「这条
@@ -528,12 +588,16 @@ arbfilter_key_take( uchar      (* keys)[ 32UL ],
          * 热账户表命中：收这笔交易**所有会被提交进 bank 的账户**，判据与
            arbfilter_committable 一致（提交阶段真正会写进账户库的那一批）。
 
+
        两条路径都可能装不下 keys_cap 条：截断并置 keys_trunc，不静默丢。
 
-     - key_rule：与 keys 一一对应的归属信息——keys[i] 是被 rules[key_rule[i]]
-       选出来的；热账户表路径的账户写 FD_ARBFILTER_KEY_RULE_NONE。同一账户被
-       多条规则选中时保留第一个选中它的规则（与 keys 的首次出现为准一致）。
-       传 NULL 表示不需要归属。
+     - indices / idx_cnt / hits / hit_cnt：**指令实例**。每命中一条指令就开一条
+       实例（hits[hit]：命中哪条规则 + 在索引表里占的哪一段），这条指令按位图
+       选中的账户依次写进 indices[…]（每个字节是 keys[] 的下标）。同一条规则被两
+       条指令命中就是两条实例，各自带自己的账户；共享账户在 keys[] 里只占一格，
+       两条实例都指回它。热账户表路径只有一条实例，rule_idx 为 NONE，引用全部会
+       被提交的账户。三张表必须同时给（keys+indices+hits），否则不收集账户——只
+       给 keys 无法表达分组。三条计数任一装不下都置截断。
 
    判定分两段，顺序即短路顺序：
 
@@ -587,15 +651,22 @@ fd_arbfilter_collect( fd_arbfilter_shmem_t const *  filter,
                       ulong *                       rule_cnt,
                       ulong                         rules_cap,
                       uchar                      (* keys)[ 32UL ],
-                      uchar *                       key_rule,   /* 可为 NULL */
                       ulong *                       key_cnt,
                       ulong                         keys_cap,
+                      uchar *                       indices,    /* keys_cap 上限内的下标表 */
+                      ulong *                       idx_cnt,
+                      ulong                         idx_cap,
+                      fd_arbfilter_hit_t *          hits,
+                      ulong *                       hit_cnt,
+                      ulong                         hits_cap,
                       int *                         keys_trunc ) {
   (void)trace_ovf; /* 判定不受溢出影响，只有统计用到它 */
 
   ulong bits = 0UL;
   if( FD_LIKELY( rule_cnt  ) ) *rule_cnt   = 0UL;
   if( FD_LIKELY( key_cnt   ) ) *key_cnt    = 0UL;
+  if( FD_LIKELY( idx_cnt   ) ) *idx_cnt    = 0UL;
+  if( FD_LIKELY( hit_cnt   ) ) *hit_cnt    = 0UL;
   if( FD_LIKELY( keys_trunc) ) *keys_trunc = 0;
 
   /* 账户数上界见 FD_ARBFILTER_ACC_MAX：本函数从不假设 acc_cnt 一定落在调用
@@ -603,8 +674,16 @@ fd_arbfilter_collect( fd_arbfilter_shmem_t const *  filter,
   acc_cnt = fd_ulong_min( acc_cnt, FD_ARBFILTER_ACC_MAX );
 
   ulong key_n     = 0UL;   /* keys[] 中的有效条数 */
+  ulong idx_n     = 0UL;   /* indices[] 中的有效条数 */
+  ulong hit_n     = 0UL;   /* hits[] 中的有效条数 */
   int   truncated = 0;
   ulong emitted   = 0UL;   /* 已收过的交易账户下标位图 */
+
+  /* 收集账户只看 keys；实例与索引表可以不给（只关心账户并集、不关心分组的调用
+     方）。给了 indices+hits 才会把每条命中指令的账户段记下来——只给 keys 表达不
+     出「哪几个账户属于哪次调用」。 */
+  int const collect  = !!keys;
+  int const grouping = !!( indices && hits );
 
   /* 第一段：指令轨迹，program + 指令前缀，命中后按该规则的位图收账户。 */
   fd_txn_instr_trace_t const * tr = (fd_txn_instr_trace_t const *)trace;
@@ -638,11 +717,20 @@ fd_arbfilter_collect( fd_arbfilter_shmem_t const *  filter,
        规则会返回它的下标，不落到这里。 */
     if( FD_UNLIKELY( rules && rule_idx==FD_ARBFILTER_KEY_RULE_NONE ) ) truncated = 1;
 
+    /* 只判定不收集的调用（keys 为空）跳过收集段，因此 BM_OOR 只在收集路径上
+       出现。 */
+    if( FD_UNLIKELY( !collect ) ) continue;
+
+    /* 这条指令就是**一次实例**：先开一条实例，再把它选中的账户依次写进索引表，
+       最后记下这一段。同一条规则被两条指令命中因此是两条实例，各自带自己的
+       账户——这正是平铺账户表表达不了的那一层。 */
+    ulong hit_at  = grouping ? arbfilter_hit_open( hits, &hit_n, hits_cap, &truncated, rule_idx )
+                             : ULONG_MAX;
+    ulong idx_off = idx_n;
+
     /* 按位图收账户：bit i = 这条指令的第 i 个账户。位号超出该指令的账户数说明
        位图配错了（多配的位被忽略，可观测），交易账户下标越界则说明轨迹与账户
-       表不同步，同样跳过。只判定不收集的调用（keys 为 NULL）跳过这一段，因此
-       BM_OOR 只在收集路径上出现。 */
-    if( FD_UNLIKELY( !keys ) ) continue;
+       表不同步，同样跳过。 */
     ulong bitmap = pfx->bitmap;
     ulong n      = (ulong)rec->acct_cnt;
     if( FD_UNLIKELY( n>(ulong)FD_TXN_INSTR_TRACE_ACCT_MAX ) ) n = (ulong)FD_TXN_INSTR_TRACE_ACCT_MAX;
@@ -651,8 +739,12 @@ fd_arbfilter_collect( fd_arbfilter_shmem_t const *  filter,
       if( FD_UNLIKELY( b>=n ) ) { bits |= FD_ARBFILTER_BIT_BM_OOR; continue; }
       ulong tx_idx = (ulong)rec->acct[ b ];
       if( FD_UNLIKELY( tx_idx>=acc_cnt ) ) continue;
-      arbfilter_key_take( keys, key_rule, &key_n, keys_cap, &truncated, accs, tx_idx, &emitted, rule_idx );
+      ulong key_idx = arbfilter_key_take( keys, &key_n, keys_cap, &truncated, accs, tx_idx, &emitted );
+      if( FD_UNLIKELY( key_idx==ULONG_MAX ) ) continue;          /* 账户表满 */
+      if( FD_LIKELY( grouping ) ) arbfilter_index_push( indices, &idx_n, idx_cap, &truncated, key_idx );
     }
+
+    if( FD_LIKELY( hit_at!=ULONG_MAX ) ) arbfilter_hit_close( hits, hit_at, idx_off, idx_n );
   }
 
   /* 第二段：热账户表，只在第 1 段没有任何命中时探测；命中后带出这笔交易会被
@@ -676,17 +768,27 @@ fd_arbfilter_collect( fd_arbfilter_shmem_t const *  filter,
       bits |= FD_ARBFILTER_BIT_HOT_ACCOUNT;
 
       /* 再收集：命中后带出所有会被提交的账户，与命中的是哪一个无关（这几个账
-         户是同一个 slab 上的状态，下游要一起读）。 */
-      if( FD_LIKELY( keys ) ) for( ulong i=0UL; i<acc_cnt; i++ ) {
-        if( FD_LIKELY( !arbfilter_committable( writable, touched, acquired, commit_ok, i ) ) ) continue;
-        if( FD_UNLIKELY( key_n>=keys_cap ) ) { truncated = 1; continue; } /* 继续扫，确认还有没有可提交账户 */
-        arbfilter_key_take( keys, key_rule, &key_n, keys_cap, &truncated, accs, i, &emitted,
-                            FD_ARBFILTER_KEY_RULE_NONE );
+         户是同一个 slab 上的状态，下游要一起读）。这条路径只有一条实例，规则
+         归属为 NONE。 */
+      if( FD_LIKELY( collect ) ) {
+        ulong hit_at  = grouping ? arbfilter_hit_open( hits, &hit_n, hits_cap, &truncated,
+                                                      (uchar)FD_ARBFILTER_KEY_RULE_NONE )
+                                 : ULONG_MAX;
+        ulong idx_off = idx_n;
+        for( ulong i=0UL; i<acc_cnt; i++ ) {
+          if( FD_LIKELY( !arbfilter_committable( writable, touched, acquired, commit_ok, i ) ) ) continue;
+          ulong key_idx = arbfilter_key_take( keys, &key_n, keys_cap, &truncated, accs, i, &emitted );
+          if( FD_UNLIKELY( key_idx==ULONG_MAX ) ) continue;      /* 账户表满 */
+          if( FD_LIKELY( grouping ) ) arbfilter_index_push( indices, &idx_n, idx_cap, &truncated, key_idx );
+        }
+        if( FD_LIKELY( hit_at!=ULONG_MAX ) ) arbfilter_hit_close( hits, hit_at, idx_off, idx_n );
       }
     }
   }
 
   if( FD_LIKELY( key_cnt    ) ) *key_cnt    = key_n;
+  if( FD_LIKELY( idx_cnt    ) ) *idx_cnt    = idx_n;
+  if( FD_LIKELY( hit_cnt    ) ) *hit_cnt    = hit_n;
   if( FD_LIKELY( keys_trunc ) ) *keys_trunc = truncated;
   return bits;
 }
@@ -704,7 +806,11 @@ fd_arbfilter_match( fd_arbfilter_shmem_t const * f,
   return fd_arbfilter_collect( f, accs, acc_cnt,
                                NULL, NULL, NULL, 1,
                                trace, trace_cnt, 0,
-                               NULL, NULL, 0UL, NULL, NULL, NULL, 0UL, NULL );
+                               NULL, NULL, 0UL,
+                               NULL, NULL, 0UL,
+                               NULL, NULL, 0UL,
+                               NULL, NULL, 0UL,
+                               NULL );
 }
 
 #endif /* HEADER_fd_src_discof_arb_fd_arbfilter_h */

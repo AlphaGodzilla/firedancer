@@ -477,10 +477,13 @@ test_match( void * mem ) {
   /* 1）程序在表里且前缀匹配 → PROG_PREFIX，规则带上命中的那条前缀。 */
   test_trace( &trace[ 0 ], 1UL, 1U, d7 );
   ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
-                                     NULL, NULL, NULL, 1,
-                                     trace, 1UL, 0,
-                                     rules, &rule_cnt, 4UL,
-                                     keys, NULL, &key_cnt, 8UL, NULL );
+                                    NULL, NULL, NULL, 1,
+                                    trace, 1UL, 0,
+                                    rules, &rule_cnt, 4UL,
+                                    keys, &key_cnt, 8UL,
+                                    NULL, NULL, 0UL,
+                                    NULL, NULL, 0UL,
+                                    NULL );
   FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
   FD_TEST( rule_cnt==1UL );
   FD_TEST( !memcmp( rules[ 0 ].program, prog_a, 32UL ) );
@@ -489,10 +492,13 @@ test_match( void * mem ) {
   /* 2）程序命中但前缀不匹配 → 只有诊断位，没有规则（这笔交易会落到热账户表）。 */
   test_trace( &trace[ 0 ], 1UL, 1U, d8 );
   bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
-                               NULL, NULL, NULL, 1,
-                               trace, 1UL, 0,
-                               rules, &rule_cnt, 4UL,
-                               keys, NULL, &key_cnt, 8UL, NULL );
+                              NULL, NULL, NULL, 1,
+                              trace, 1UL, 0,
+                              rules, &rule_cnt, 4UL,
+                              keys, &key_cnt, 8UL,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              NULL );
   FD_TEST( bits==FD_ARBFILTER_BIT_PFX_MISS );
   FD_TEST( rule_cnt==0UL );
 
@@ -505,10 +511,13 @@ test_match( void * mem ) {
   uchar d9[ 1UL ] = { 0x09U };
   test_trace( &trace[ 0 ], 2UL, 1U, d9 );
   bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
-                               NULL, NULL, NULL, 1,
-                               trace, 1UL, 0,
-                               rules, &rule_cnt, 4UL,
-                               keys, NULL, &key_cnt, 8UL, NULL );
+                              NULL, NULL, NULL, 1,
+                              trace, 1UL, 0,
+                              rules, &rule_cnt, 4UL,
+                              keys, &key_cnt, 8UL,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              NULL );
   FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
   FD_TEST( rule_cnt==1UL );
   FD_TEST( !memcmp( rules[ 0 ].program, prog_b, 32UL ) );
@@ -518,10 +527,13 @@ test_match( void * mem ) {
   test_trace( &trace[ 0 ], 1UL, 1U, d7 );
   test_trace( &trace[ 1 ], 2UL, 1U, d9 );
   bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
-                               NULL, NULL, NULL, 1,
-                               trace, 2UL, 0,
-                               rules, &rule_cnt, 4UL,
-                               keys, NULL, &key_cnt, 8UL, NULL );
+                              NULL, NULL, NULL, 1,
+                              trace, 2UL, 0,
+                              rules, &rule_cnt, 4UL,
+                              keys, &key_cnt, 8UL,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              NULL );
   FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
   FD_TEST( rule_cnt==2UL );
 
@@ -529,10 +541,13 @@ test_match( void * mem ) {
   test_trace( &trace[ 0 ], 1UL, 1U, d7 );
   test_trace( &trace[ 1 ], 1UL, 1U, d7 );
   bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
-                               NULL, NULL, NULL, 1,
-                               trace, 2UL, 0,
-                               rules, &rule_cnt, 4UL,
-                               keys, NULL, &key_cnt, 8UL, NULL );
+                              NULL, NULL, NULL, 1,
+                              trace, 2UL, 0,
+                              rules, &rule_cnt, 4UL,
+                              keys, &key_cnt, 8UL,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              NULL );
   FD_TEST( rule_cnt==1UL );
 
   /* 7）空轨迹、也没有热账户：不命中。 */
@@ -543,10 +558,13 @@ test_match( void * mem ) {
   /* 8）轨迹溢出标志不改变判定（只有统计用到它）：仍按已记录的指令判。 */
   test_trace( &trace[ 0 ], 1UL, 1U, d7 );
   bits = fd_arbfilter_collect( f, (uchar const *)accs, 5UL,
-                               NULL, NULL, NULL, 1,
-                               trace, 1UL, 1 /* overflow */,
-                               rules, &rule_cnt, 4UL,
-                               keys, NULL, &key_cnt, 8UL, NULL );
+                              NULL, NULL, NULL, 1,
+                              trace, 1UL, 1 /* overflow */,
+                              rules, &rule_cnt, 4UL,
+                              keys, &key_cnt, 8UL,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              NULL );
   FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
 
   /* 9）轨迹里的 program_id 越界（交易数据不一致）：跳过该条，不崩。 */
@@ -600,10 +618,13 @@ test_match_acc_fallback( void * mem ) {
   uchar d8[ 1UL ] = { 0x08U };
   test_trace( &trace[ 0 ], 1UL, 1U, d8 );
   ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, 3UL,
-                                     writable, touched, acquired, 1,
-                                     trace, 1UL, 0,
-                                     rules, &rule_cnt, 2UL,
-                                     keys, NULL, &key_cnt, 4UL, NULL );
+                                    writable, touched, acquired, 1,
+                                    trace, 1UL, 0,
+                                    rules, &rule_cnt, 2UL,
+                                    keys, &key_cnt, 4UL,
+                                    NULL, NULL, 0UL,
+                                    NULL, NULL, 0UL,
+                                    NULL );
   FD_TEST( bits==( FD_ARBFILTER_BIT_PFX_MISS|FD_ARBFILTER_BIT_HOT_ACCOUNT ) );
   FD_TEST( rule_cnt==0UL );
 
@@ -612,30 +633,39 @@ test_match_acc_fallback( void * mem ) {
   uchar d0[ 1UL ] = { 0x00U };
   test_trace( &trace[ 0 ], 0UL, 1U, d0 );
   bits = fd_arbfilter_collect( f, (uchar const *)accs, 3UL,
-                               writable, touched, acquired, 1,
-                               trace, 1UL, 0,
-                               rules, &rule_cnt, 2UL,
-                               keys, NULL, &key_cnt, 4UL, NULL );
+                              writable, touched, acquired, 1,
+                              trace, 1UL, 0,
+                              rules, &rule_cnt, 2UL,
+                              keys, &key_cnt, 4UL,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              NULL );
   FD_TEST( bits==FD_ARBFILTER_BIT_HOT_ACCOUNT );
   FD_TEST( key_cnt==3UL ); /* 三个账户都可提交，全部带出 */
 
   /* 3）池账户在表里但不会被提交（没有被改动）：不命中。 */
   touched[ 2 ] = 0U;
   bits = fd_arbfilter_collect( f, (uchar const *)accs, 3UL,
-                               writable, touched, acquired, 1,
-                               trace, 1UL, 0,
-                               rules, &rule_cnt, 2UL,
-                               keys, NULL, &key_cnt, 4UL, NULL );
+                              writable, touched, acquired, 1,
+                              trace, 1UL, 0,
+                              rules, &rule_cnt, 2UL,
+                              keys, &key_cnt, 4UL,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              NULL );
   FD_TEST( bits==0UL );
   FD_TEST( key_cnt==0UL );
 
   /* 4）交易失败（commit_ok=0）：没有任何账户会被提交，也不命中。 */
   touched[ 2 ] = 1U;
   bits = fd_arbfilter_collect( f, (uchar const *)accs, 3UL,
-                               writable, touched, acquired, 0,
-                               trace, 1UL, 0,
-                               rules, &rule_cnt, 2UL,
-                               keys, NULL, &key_cnt, 4UL, NULL );
+                              writable, touched, acquired, 0,
+                              trace, 1UL, 0,
+                              rules, &rule_cnt, 2UL,
+                              keys, &key_cnt, 4UL,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              NULL );
   FD_TEST( bits==0UL );
 }
 
@@ -685,24 +715,34 @@ test_collect_prog_bitmap( void * mem ) {
   test_trace_accts( &trace[ 0 ], 4UL, map );
 
   fd_arbfilter_rule_t rules[ 4UL ];
-  ulong               rule_cnt  = 0UL;
+  fd_arbfilter_hit_t  hits [ 4UL ];
+  uchar               indices[ 8UL ];
+  ulong               rule_cnt   = 0UL;
   uchar               keys[ ACC_CNT ][ 32UL ];
-  uchar               key_rule[ ACC_CNT ];
-  ulong               key_cnt   = 0UL;
+  ulong               key_cnt    = 0UL;
+  ulong               idx_cnt    = 0UL;
+  ulong               hit_cnt    = 0UL;
   int                 keys_trunc = 0;
 
   ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
-                                     writable, touched, acquired, 1,
-                                     trace, 1UL, 0,
-                                     rules, &rule_cnt, 4UL,
-                                     keys, key_rule, &key_cnt, ACC_CNT, &keys_trunc );
+                                    writable, touched, acquired, 1,
+                                    trace, 1UL, 0,
+                                    rules, &rule_cnt, 4UL,
+                                    keys, &key_cnt, ACC_CNT,
+                                    indices, &idx_cnt, ACC_CNT,
+                                    hits, &hit_cnt, ACC_CNT,
+                                    &keys_trunc );
   FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
   FD_TEST( rule_cnt==1UL );
   FD_TEST( key_cnt==2UL );
   FD_TEST( keys_trunc==0 );
   FD_TEST( !memcmp( keys[ 0 ], accs[ 3 ], 32UL ) );
   FD_TEST( !memcmp( keys[ 1 ], accs[ 5 ], 32UL ) );
-  FD_TEST( key_rule[ 0 ]==0U && key_rule[ 1 ]==0U );   /* 都来自规则 0 */
+  /* 一条实例、两条引用：引用指回账户表，账户表里这两条各占一格。 */
+  FD_TEST( hit_cnt==1UL );
+  FD_TEST( hits[ 0 ].rule_idx==0U );
+  FD_TEST( hits[ 0 ].idx_off==0U && hits[ 0 ].idx_len==2U );
+  FD_TEST( indices[ 0 ]==0U && indices[ 1 ]==1U );
 
   /* 两条规则同时命中（同一笔交易里两条指令）：账户按并集去重，重复的 accs[5]
      只出现一次，顺序是「规则 1 的位 1、位 3，再规则 2 的位 0」；归属按首次
@@ -711,20 +751,29 @@ test_collect_prog_bitmap( void * mem ) {
   test_trace_accts( &trace[ 1 ], 4UL, map );
   rule_cnt = 0UL;
   key_cnt  = 0UL;
+  idx_cnt  = 0UL;
+  hit_cnt  = 0UL;
   bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
-                               writable, touched, acquired, 1,
-                               trace, 2UL, 0,
-                               rules, &rule_cnt, 4UL,
-                               keys, key_rule, &key_cnt, ACC_CNT, &keys_trunc );
+                              writable, touched, acquired, 1,
+                              trace, 2UL, 0,
+                              rules, &rule_cnt, 4UL,
+                              keys, &key_cnt, ACC_CNT,
+                              indices, &idx_cnt, ACC_CNT,
+                              hits, &hit_cnt, ACC_CNT,
+                              &keys_trunc );
   FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
   FD_TEST( rule_cnt==2UL );
   FD_TEST( key_cnt==3UL );
   FD_TEST( !memcmp( keys[ 0 ], accs[ 3 ], 32UL ) );
   FD_TEST( !memcmp( keys[ 1 ], accs[ 5 ], 32UL ) );
   FD_TEST( !memcmp( keys[ 2 ], accs[ 4 ], 32UL ) );
-  FD_TEST( key_rule[ 0 ]==0U );                        /* 规则 0（前缀 07） */
-  FD_TEST( key_rule[ 1 ]==0U );                        /* 两条规则都选它：保留首个 */
-  FD_TEST( key_rule[ 2 ]==1U );                        /* 规则 1（前缀 08） */
+  /* 两条实例：规则 0 选 accs[3]、accs[5]；规则 1 选 accs[4]、accs[5]。accs[5] 被
+     两条实例共用，在账户表里只占一格（下标 1），两条实例都指回它。 */
+  FD_TEST( hit_cnt==2UL );
+  FD_TEST( hits[ 0 ].rule_idx==0U && hits[ 0 ].idx_off==0U && hits[ 0 ].idx_len==2U );
+  FD_TEST( hits[ 1 ].rule_idx==1U && hits[ 1 ].idx_off==2U && hits[ 1 ].idx_len==2U );
+  FD_TEST( indices[ 0 ]==0U && indices[ 1 ]==1U );
+  FD_TEST( indices[ 2 ]==2U && indices[ 3 ]==1U );
 
   /* 位图里的位超出该指令的账户数：该位被忽略，同时置诊断位（配置错要现形）。 */
   ents[ 0 ].pfx_cnt      = 1U;
@@ -733,10 +782,13 @@ test_collect_prog_bitmap( void * mem ) {
   rule_cnt = 0UL;
   key_cnt  = 0UL;
   bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
-                               writable, touched, acquired, 1,
-                               trace, 1UL, 0,
-                               rules, &rule_cnt, 4UL,
-                               keys, NULL, &key_cnt, ACC_CNT, &keys_trunc );
+                              writable, touched, acquired, 1,
+                              trace, 1UL, 0,
+                              rules, &rule_cnt, 4UL,
+                              keys, &key_cnt, ACC_CNT,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              &keys_trunc );
   FD_TEST( bits==( FD_ARBFILTER_BIT_PROG_PREFIX|FD_ARBFILTER_BIT_BM_OOR ) );
   FD_TEST( key_cnt==1UL );
   FD_TEST( !memcmp( keys[ 0 ], accs[ 4 ], 32UL ) );
@@ -747,10 +799,13 @@ test_collect_prog_bitmap( void * mem ) {
   rule_cnt = 0UL;
   key_cnt  = 0UL;
   bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
-                               writable, touched, acquired, 1,
-                               trace, 1UL, 0,
-                               rules, &rule_cnt, 4UL,
-                               keys, NULL, &key_cnt, ACC_CNT, &keys_trunc );
+                              writable, touched, acquired, 1,
+                              trace, 1UL, 0,
+                              rules, &rule_cnt, 4UL,
+                              keys, &key_cnt, ACC_CNT,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              &keys_trunc );
   FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
   FD_TEST( key_cnt==0UL );
 
@@ -795,25 +850,34 @@ test_collect_rules_full( void * mem ) {
   test_trace_accts( &trace[ 1 ], 1UL, map_b );
 
   fd_arbfilter_rule_t rules[ 1UL ];
+  fd_arbfilter_hit_t  hits [ 4UL ];
+  uchar               indices[ 8UL ];
   ulong               rule_cnt   = 0UL;
   uchar               keys[ ACC_CNT ][ 32UL ];
-  uchar               key_rule[ ACC_CNT ];
   ulong               key_cnt    = 0UL;
+  ulong               idx_cnt    = 0UL;
+  ulong               hit_cnt    = 0UL;
   int                 keys_trunc = 0;
 
   ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
-                                     NULL, NULL, NULL, 1,
-                                     trace, 2UL, 0,
-                                     rules, &rule_cnt, 1UL,
-                                     keys, key_rule, &key_cnt, ACC_CNT, &keys_trunc );
+                                    NULL, NULL, NULL, 1,
+                                    trace, 2UL, 0,
+                                    rules, &rule_cnt, 1UL,
+                                    keys, &key_cnt, ACC_CNT,
+                                    indices, &idx_cnt, ACC_CNT,
+                                    hits, &hit_cnt, ACC_CNT,
+                                    &keys_trunc );
   FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
   FD_TEST( rule_cnt==1UL );      /* 只装得下一条规则 */
   FD_TEST( key_cnt==2UL );       /* 两个账户都在：规则装不下不等于账户可以丢 */
   FD_TEST( keys_trunc==1 );      /* 归属不全，必须让读者看见 */
   FD_TEST( !memcmp( keys[ 0 ], accs[ 0 ], 32UL ) );
   FD_TEST( !memcmp( keys[ 1 ], accs[ 1 ], 32UL ) );
-  FD_TEST( key_rule[ 0 ]==0U );
-  FD_TEST( key_rule[ 1 ]==FD_ARBFILTER_KEY_RULE_NONE );    /* 规则 1 没记下来 */
+  /* 两条实例都在：规则装不下只影响归属，不影响账户。 */
+  FD_TEST( hit_cnt==2UL );
+  FD_TEST( hits[ 0 ].rule_idx==0U );
+  FD_TEST( hits[ 1 ].rule_idx==FD_ARBFILTER_KEY_RULE_NONE ); /* 规则 1 没记下来 */
+  FD_TEST( indices[ 0 ]==0U && indices[ 1 ]==1U );
 }
 
 /* test_collect_acc_keys 覆盖热账户表路径的账户收集：命中后带出这笔交易所有会
@@ -841,34 +905,47 @@ test_collect_acc_keys( void * mem ) {
   /* 会被提交的是 accs[0]、accs[2]、accs[3]（热账户本身）。 */
 
   fd_arbfilter_rule_t rules[ 4UL ];
-  ulong               rule_cnt  = 0UL;
+  fd_arbfilter_hit_t  hits [ 4UL ];
+  uchar               indices[ 8UL ];
+  ulong               rule_cnt   = 0UL;
   uchar               keys[ ACC_CNT ][ 32UL ];
-  uchar               key_rule[ ACC_CNT ];
-  ulong               key_cnt   = 0UL;
+  ulong               key_cnt    = 0UL;
+  ulong               idx_cnt    = 0UL;
+  ulong               hit_cnt    = 0UL;
   int                 keys_trunc = 0;
 
   ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
-                                     writable, touched, acquired, 1,
-                                     NULL, 0UL, 0,
-                                     rules, &rule_cnt, 4UL,
-                                     keys, key_rule, &key_cnt, ACC_CNT, &keys_trunc );
+                                    writable, touched, acquired, 1,
+                                    NULL, 0UL, 0,
+                                    rules, &rule_cnt, 4UL,
+                                    keys, &key_cnt, ACC_CNT,
+                                    indices, &idx_cnt, ACC_CNT,
+                                    hits, &hit_cnt, ACC_CNT,
+                                    &keys_trunc );
   FD_TEST( bits==FD_ARBFILTER_BIT_HOT_ACCOUNT );
   FD_TEST( rule_cnt==0UL );
   FD_TEST( key_cnt==3UL );
   FD_TEST( !memcmp( keys[ 0 ], accs[ 0 ], 32UL ) );
   FD_TEST( !memcmp( keys[ 1 ], accs[ 2 ], 32UL ) );
   FD_TEST( !memcmp( keys[ 2 ], accs[ 3 ], 32UL ) );
-  /* 热账户表路径没有规则：每个账户的归属都是 NONE（而不是 0，0 是合法规则）。 */
-  for( ulong i=0UL; i<key_cnt; i++ ) FD_TEST( key_rule[ i ]==FD_ARBFILTER_KEY_RULE_NONE );
+  /* 热账户表路径只有一条实例、归属 NONE（而不是 0，0 是合法规则），引用按账户
+     表顺序铺满。 */
+  FD_TEST( hit_cnt==1UL );
+  FD_TEST( hits[ 0 ].rule_idx==FD_ARBFILTER_KEY_RULE_NONE );
+  FD_TEST( hits[ 0 ].idx_off==0U && hits[ 0 ].idx_len==3U );
+  for( ulong i=0UL; i<3UL; i++ ) FD_TEST( indices[ i ]==(uchar)i );
 
   /* 容量不足时截断：只带 1 个（发布侧据此置 TRUNCATED 位）。 */
   key_cnt    = 0UL;
   keys_trunc = 0;
   bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
-                               writable, touched, acquired, 1,
-                               NULL, 0UL, 0,
-                               rules, &rule_cnt, 4UL,
-                               keys, NULL, &key_cnt, 1UL, &keys_trunc );
+                              writable, touched, acquired, 1,
+                              NULL, 0UL, 0,
+                              rules, &rule_cnt, 4UL,
+                              keys, &key_cnt, 1UL,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              &keys_trunc );
   FD_TEST( bits==FD_ARBFILTER_BIT_HOT_ACCOUNT );
   FD_TEST( key_cnt==1UL );
   FD_TEST( keys_trunc==1 );
@@ -878,10 +955,13 @@ test_collect_acc_keys( void * mem ) {
   key_cnt    = 0UL;
   keys_trunc = 0;
   bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
-                               writable, touched, acquired, 0,
-                               NULL, 0UL, 0,
-                               rules, &rule_cnt, 4UL,
-                               keys, NULL, &key_cnt, ACC_CNT, &keys_trunc );
+                              writable, touched, acquired, 0,
+                              NULL, 0UL, 0,
+                              rules, &rule_cnt, 4UL,
+                              keys, &key_cnt, ACC_CNT,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              &keys_trunc );
   FD_TEST( bits==0UL );
   FD_TEST( key_cnt==0UL );
 }
@@ -928,11 +1008,13 @@ test_collect_many_accounts( void * mem ) {
 
   /* 1）收集缓冲比选中的账户窄：只装下 32 个，其余按截断丢弃。 */
   ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
-                                     NULL, NULL, NULL, 1,
-                                     trace, 1UL, 0,
-                                     rules, &rule_cnt, 1UL,
-                                     keys, NULL, &key_cnt, 32UL,
-                                     &keys_trunc );
+                                    NULL, NULL, NULL, 1,
+                                    trace, 1UL, 0,
+                                    rules, &rule_cnt, 1UL,
+                                    keys, &key_cnt, 32UL,
+                                    NULL, NULL, 0UL,
+                                    NULL, NULL, 0UL,
+                                    &keys_trunc );
   FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
   FD_TEST( key_cnt==32UL );
   FD_TEST( keys_trunc==1 );
@@ -943,7 +1025,9 @@ test_collect_many_accounts( void * mem ) {
   memset( sig, 0, sizeof(sig) );
   fd_arbnotify_t rec;
   fd_arbnotify_fill( &rec, 1UL, 1UL, 1UL, 1U, 1U, (ushort)bits, sig,
-                     (uchar const *)keys, NULL, key_cnt,
+                     (uchar const *)keys, key_cnt,
+                     NULL, 0UL,
+                     NULL, 0UL,
                      rules, rule_cnt, keys_trunc );
   FD_TEST( rec.flags&FD_ARBNOTIFY_FLAG_TRUNCATED );
 
@@ -951,11 +1035,13 @@ test_collect_many_accounts( void * mem ) {
   key_cnt    = 0UL;
   keys_trunc = 0;
   bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
-                               NULL, NULL, NULL, 1,
-                               trace, 1UL, 0,
-                               rules, &rule_cnt, 1UL,
-                               keys, NULL, &key_cnt, FD_ARBNOTIFY_KEY_MAX,
-                               &keys_trunc );
+                              NULL, NULL, NULL, 1,
+                              trace, 1UL, 0,
+                              rules, &rule_cnt, 1UL,
+                              keys, &key_cnt, FD_ARBNOTIFY_KEY_MAX,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              &keys_trunc );
   FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
   FD_TEST( key_cnt==ACC_CNT );
   FD_TEST( keys_trunc==0 );
@@ -965,11 +1051,13 @@ test_collect_many_accounts( void * mem ) {
   key_cnt    = 0UL;
   keys_trunc = 0;
   bits = fd_arbfilter_collect( f, (uchar const *)accs, FD_ARBFILTER_ACC_MAX+64UL,
-                               NULL, NULL, NULL, 1,
-                               trace, 1UL, 0,
-                               rules, &rule_cnt, 1UL,
-                               keys, NULL, &key_cnt, 32UL,
-                               &keys_trunc );
+                              NULL, NULL, NULL, 1,
+                              trace, 1UL, 0,
+                              rules, &rule_cnt, 1UL,
+                              keys, &key_cnt, 32UL,
+                              NULL, NULL, 0UL,
+                              NULL, NULL, 0UL,
+                              &keys_trunc );
   FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
   /* 超过 FD_ARBFILTER_ACC_MAX 的账户下标被当作越界跳过，剩下的仍按位图收。 */
   ulong expect_keys = FD_ARBFILTER_ACC_MAX<32UL ? (ulong)FD_ARBFILTER_ACC_MAX : 32UL;
@@ -977,15 +1065,19 @@ test_collect_many_accounts( void * mem ) {
   FD_TEST( keys_trunc==( FD_ARBFILTER_ACC_MAX<32UL ? 0 : 1 ) );
 }
 
-/* test_notify_fill 验证命中记录：字段落位、尾部清零、截断位置位。 */
+/* test_notify_fill 验证命中记录：三层账户表落位、实例段截断、尾部清零、截断位
+   置位。 */
 
 static void
 test_notify_fill( void ) {
-  FD_TEST( sizeof(fd_arbnotify_t)==2544UL );
-  FD_TEST( offsetof( fd_arbnotify_t, sig  )== 36UL );
-  FD_TEST( offsetof( fd_arbnotify_t, keys    )== 100UL );
-  FD_TEST( offsetof( fd_arbnotify_t, key_rule)==2148UL );
-  FD_TEST( offsetof( fd_arbnotify_t, rules   )==2212UL );
+  /* 布局账目：40 头 + 64 sig + 64*32 账户 + 256 引用 + 16*4 实例 + 8*41 规则。 */
+  FD_TEST( sizeof(fd_arbnotify_t)==2800UL );
+  FD_TEST( offsetof( fd_arbnotify_t, sig     )==  40UL );
+  FD_TEST( offsetof( fd_arbnotify_t, keys    )== 104UL );
+  FD_TEST( offsetof( fd_arbnotify_t, indices )==2152UL );
+  FD_TEST( offsetof( fd_arbnotify_t, hits    )==2408UL );
+  FD_TEST( offsetof( fd_arbnotify_t, rules   )==2472UL );
+  FD_TEST( sizeof(fd_arbfilter_hit_t)==4UL );
 
   uchar keys[ FD_ARBNOTIFY_KEY_MAX+2UL ][ 32UL ];
   for( ulong i=0UL; i<FD_ARBNOTIFY_KEY_MAX+2UL; i++ ) test_key( keys[ i ], 200UL+i, 13U );
@@ -1002,57 +1094,90 @@ test_notify_fill( void ) {
   for( ulong i=0UL; i<64UL; i++ ) sig[ i ] = (uchar)( 0xa0U+i );
 
   uchar rec_mem[ sizeof(fd_arbnotify_t) ] __attribute__((aligned(alignof(fd_arbnotify_t))));
-  uchar key_rule[ 3UL ] = { 0U, 1U, FD_ARBFILTER_KEY_RULE_NONE };
+
+  /* 两条实例：规则 0 引用账户 0、1；规则 1 引用账户 2。账户 1 与账户 2 故意让第二
+     条实例的引用段跨过共享格，验证实例只记起止、引用照抄。 */
+  fd_arbfilter_hit_t hits[ 3UL ] = {
+    { .rule_idx = 0U,                .idx_off = 0U, .idx_len = 2U, ._pad = 0U },
+    { .rule_idx = 1U,                .idx_off = 2U, .idx_len = 1U, ._pad = 0U },
+    { .rule_idx = FD_ARBFILTER_KEY_RULE_NONE, .idx_off = 0U, .idx_len = 0U, ._pad = 0U },
+  };
+  uchar indices[ 3UL ] = { 0U, 1U, 2U };
+
   fd_arbnotify_t * rec = fd_arbnotify_fill(
       (fd_arbnotify_t *)rec_mem,
       42UL, 7UL, 3UL, 5U, 99U,
       (ushort)( FD_ARBFILTER_BIT_PROG_PREFIX|FD_ARBFILTER_BIT_PFX_MISS ),
       sig,
-      (uchar const *)keys, key_rule, 3UL,
+      (uchar const *)keys, 3UL,
+      indices, 3UL,
+      hits, 2UL,
       rules, 2UL, 0 );
 
   FD_TEST( rec==(fd_arbnotify_t *)rec_mem );
   FD_TEST( rec->slot==42UL && rec->bank_seq==7UL && rec->order_key==3UL );
   FD_TEST( rec->accdb_fork_id==5U && rec->accdb_generation==99U );
   FD_TEST( rec->matched==( FD_ARBFILTER_BIT_PROG_PREFIX|FD_ARBFILTER_BIT_PFX_MISS ) );
-  FD_TEST( rec->key_cnt==3U );
-  FD_TEST( rec->rule_cnt==2U );
+  FD_TEST( rec->key_cnt==3U && rec->idx_cnt==3U && rec->hit_cnt==2U && rec->rule_cnt==2U );
   FD_TEST( rec->flags==0U );
   FD_TEST( !memcmp( rec->sig, sig, 64UL ) );
-  for( ulong i=0UL; i<3UL; i++ ) FD_TEST( !memcmp( rec->keys[ i ], keys[ i ], 32UL ) );
-  /* keys[i] 的归属原样落位；尾部槽统一写 NONE 而不是 0（0 是合法规则下标）。 */
-  FD_TEST( rec->key_rule[ 0 ]==0U && rec->key_rule[ 1 ]==1U );
-  FD_TEST( rec->key_rule[ 2 ]==FD_ARBFILTER_KEY_RULE_NONE );
-  for( ulong i=3UL; i<FD_ARBNOTIFY_KEY_MAX; i++ )
-    FD_TEST( rec->key_rule[ i ]==FD_ARBFILTER_KEY_RULE_NONE );
+  for( ulong i=0UL; i<3UL; i++ ) {
+    FD_TEST( !memcmp( rec->keys[ i ], keys[ i ], 32UL ) );
+    FD_TEST( rec->indices[ i ]==indices[ i ] );
+  }
+  FD_TEST( rec->hits[ 0 ].rule_idx==0U && rec->hits[ 0 ].idx_off==0U && rec->hits[ 0 ].idx_len==2U );
+  FD_TEST( rec->hits[ 1 ].rule_idx==1U && rec->hits[ 1 ].idx_off==2U && rec->hits[ 1 ].idx_len==1U );
   FD_TEST( !memcmp( rec->rules[ 0 ].program, rules[ 0 ].program, 32UL ) );
   FD_TEST( rec->rules[ 1 ].pfx_len==rules[ 1 ].pfx_len );
 
-  /* 尾部未用到的 key 槽与规则槽必须是 0：读者按 key_cnt/rule_cnt 截断，
-     但记录在环上会被整体拷贝，残留字节没有任何意义却会误导人工排查。 */
+  /* 尾部未用到的槽必须是 0：读者按条数截断，但记录在环上会被整体拷贝，残留字节
+     没有任何意义却会误导人工排查。 */
   for( ulong i=3UL; i<FD_ARBNOTIFY_KEY_MAX; i++ ) {
     for( ulong b=0UL; b<32UL; b++ ) FD_TEST( rec->keys[ i ][ b ]==0U );
+  }
+  for( ulong i=3UL; i<FD_ARBNOTIFY_IDX_MAX; i++ ) FD_TEST( rec->indices[ i ]==0U );
+  for( ulong i=2UL; i<FD_ARBNOTIFY_HIT_MAX; i++ ) {
+    FD_TEST( rec->hits[ i ].idx_len==0U && rec->hits[ i ].idx_off==0U );
   }
   for( ulong i=2UL; i<FD_ARBNOTIFY_RULE_MAX; i++ ) {
     FD_TEST( rec->rules[ i ].pfx_len==0U );
     FD_TEST( rec->rules[ i ].program[ 0 ]==0U );
   }
 
+  /* 实例的引用段越界、规则下标越界：按有效区截断，归属降级成 NONE，不写越界。 */
+  fd_arbfilter_hit_t bad[ 1UL ] = {
+    { .rule_idx = 9U, .idx_off = 2U, .idx_len = 9U, ._pad = 0U },
+  };
+  rec = fd_arbnotify_fill( rec,
+                           1UL, 1UL, 1UL, 1U, 1U, 0U,
+                           NULL,
+                           (uchar const *)keys, 3UL,
+                           indices, 3UL,
+                           bad, 1UL,
+                           rules, 1UL, 0 );
+  FD_TEST( rec->hits[ 0 ].rule_idx==FD_ARBFILTER_KEY_RULE_NONE );
+  FD_TEST( rec->hits[ 0 ].idx_off==2U && rec->hits[ 0 ].idx_len==1U );
+
   /* 超过容量：截断并置位，不拆分、不丢字段。 */
   rec = fd_arbnotify_fill( rec,
                            1UL, 1UL, 1UL, 1U, 1U, 0U,
                            NULL,
-                           (uchar const *)keys, NULL, FD_ARBNOTIFY_KEY_MAX+2UL,
+                           (uchar const *)keys, FD_ARBNOTIFY_KEY_MAX+2UL,
+                           indices, FD_ARBNOTIFY_IDX_MAX+2UL,
+                           hits, FD_ARBNOTIFY_HIT_MAX+2UL,
                            rules, FD_ARBNOTIFY_RULE_MAX+2UL, 0 );
   FD_TEST( rec->key_cnt==FD_ARBNOTIFY_KEY_MAX );
+  FD_TEST( rec->idx_cnt==FD_ARBNOTIFY_IDX_MAX-1UL );   /* 计数字段是 uchar */
+  FD_TEST( rec->hit_cnt==FD_ARBNOTIFY_HIT_MAX );
   FD_TEST( rec->rule_cnt==FD_ARBNOTIFY_RULE_MAX );
   FD_TEST( rec->flags&FD_ARBNOTIFY_FLAG_TRUNCATED );
   /* sig 为 NULL 时签名区写全 0。 */
   for( ulong i=0UL; i<64UL; i++ ) FD_TEST( rec->sig[ i ]==0U );
 
-  /* keys / rules 为 NULL 时按空列表处理。 */
-  rec = fd_arbnotify_fill( rec, 0UL, 0UL, 0UL, 0U, 0U, 0U, NULL, NULL, NULL, 5UL, NULL, 5UL, 0 );
-  FD_TEST( rec->key_cnt==0U && rec->rule_cnt==0U );
+  /* 四张表的指针为 NULL 时按空列表处理。 */
+  rec = fd_arbnotify_fill( rec, 0UL, 0UL, 0UL, 0U, 0U, 0U, NULL,
+                           NULL, 5UL, NULL, 5UL, NULL, 5UL, NULL, 5UL, 0 );
+  FD_TEST( rec->key_cnt==0U && rec->idx_cnt==0U && rec->hit_cnt==0U && rec->rule_cnt==0U );
   FD_TEST( rec->flags==0U );
 }
 
@@ -1235,20 +1360,26 @@ bench_collect( void * mem ) {
     if( scenario==2UL ) memcpy( accs[ 2 ], acct_key[ 7 ], 32UL );
 
     ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_TOTAL,
-                                       writable, touched, acquired, 1,
-                                       trace, trace_cnt, 0,
-                                       rules, &rule_cnt, FD_ARBNOTIFY_RULE_MAX,
-                                       keys, NULL, &key_cnt, FD_ARBNOTIFY_KEY_MAX, NULL );
+                                      writable, touched, acquired, 1,
+                                      trace, trace_cnt, 0,
+                                      rules, &rule_cnt, FD_ARBNOTIFY_RULE_MAX,
+                                      keys, &key_cnt, FD_ARBNOTIFY_KEY_MAX,
+                                      NULL, NULL, 0UL,
+                                      NULL, NULL, 0UL,
+                                      NULL );
     FD_TEST( bits!=0UL );
 
     struct timespec t0, t1;
     clock_gettime( CLOCK_MONOTONIC, &t0 );
     for( ulong n=0UL; n<LOOKUPS; n++ ) {
       fd_arbfilter_collect( f, (uchar const *)accs, ACC_TOTAL,
-                            writable, touched, acquired, 1,
-                            trace, trace_cnt, 0,
-                            rules, &rule_cnt, FD_ARBNOTIFY_RULE_MAX,
-                            keys, NULL, &key_cnt, FD_ARBNOTIFY_KEY_MAX, NULL );
+                           writable, touched, acquired, 1,
+                           trace, trace_cnt, 0,
+                           rules, &rule_cnt, FD_ARBNOTIFY_RULE_MAX,
+                           keys, &key_cnt, FD_ARBNOTIFY_KEY_MAX,
+                           NULL, NULL, 0UL,
+                           NULL, NULL, 0UL,
+                           NULL );
     }
     clock_gettime( CLOCK_MONOTONIC, &t1 );
 
