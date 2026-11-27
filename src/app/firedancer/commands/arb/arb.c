@@ -731,9 +731,20 @@ static void
 arb_watch_print( arb_accdb_ro_t *       ro,
                  fd_arbnotify_t const * rec,
                  fd_arbfilter_hit_t const * hit,
+                 ulong                  idx_off,
                  ulong                  hit_idx,
                  ulong                  at ) {
-  ulong key_idx = (ulong)rec->indices[ (ulong)hit->idx_off + at ];
+  /* 引用表的字节来自共享内存、上限 255，而账户表只有 key_cnt 格：最后一跳必须
+     自己截断（与 crates/fd 的 `table.get()` 同口径），否则异构建的记录会让这里
+     读到记录之外。 */
+  ulong key_idx = (ulong)rec->indices[ idx_off + at ];
+  ulong key_cnt = fd_ulong_min( (ulong)rec->key_cnt, (ulong)FD_ARBNOTIFY_KEY_MAX );
+  if( FD_UNLIKELY( key_idx>=key_cnt ) ) {
+    printf( "  account slot=%lu order=%lu bank=%lu fork=%u bits=0x%x hit=%lu key=<index %lu out of %lu>\n",
+            rec->slot, rec->order_key, rec->bank_seq, (uint)rec->accdb_fork_id,
+            (uint)rec->matched, hit_idx, key_idx, key_cnt );
+    return;
+  }
   FD_BASE58_ENCODE_32_BYTES( rec->keys[ key_idx ], key_b58 );
   /* 归属：rule 下标指向同一行打印的 rules=，none 表示来自热账户表。 */
   char rule_txt[ 16UL ];
@@ -850,7 +861,7 @@ arb_watch( config_t * config ) {
           char  rule_txt[ 16UL ];
           arb_watch_rule_txt( rule_txt, (ulong)hit->rule_idx );
           printf( "  hit=%lu rule=%s accounts=%lu\n", h, rule_txt, len );
-          for( ulong a=0UL; a<len; a++ ) arb_watch_print( &ro, rec, hit, h, a );
+          for( ulong a=0UL; a<len; a++ ) arb_watch_print( &ro, rec, hit, off, h, a );
         }
         records++;
         got = 1;
