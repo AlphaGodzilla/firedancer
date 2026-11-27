@@ -505,6 +505,12 @@ arbfilter_committable( uchar const * writable,
    （64 条），重复账户因此不必线性扫描。下标 >=64 时按 32 字节逐条比较定位，
    上限是 keys_cap 条。 */
 
+/* emitted 是 64 位位图、pos 是 64 格位置表：这两个结构隐含「交易账户下标 < 64」。
+   MAX_TX_ACCOUNT_LOCKS 一旦抬到 64 以上，>=64 的那批账户走不到位图，同一个账户会
+   被重复收进 keys[]（不再是越界写，但「keys[] 已去重」的契约静默失效）。因此这里钉
+   一条断言：要抬高账户锁上限，先把这个位图换成两个字并同步记录宽度。 */
+FD_STATIC_ASSERT( MAX_TX_ACCOUNT_LOCKS<=64UL, arbfilter_emitted_bitmap_covers_accounts );
+
 static inline ulong
 arbfilter_key_take( uchar      (* keys)[ 32UL ],
                     ulong *      cnt,
