@@ -813,6 +813,102 @@ test_collect_prog_bitmap( void * mem ) {
   FD_TEST( fd_arbfilter_match( f, (uchar const *)accs, ACC_CNT, trace, 1UL )==FD_ARBFILTER_BIT_PROG_PREFIX );
 }
 
+/* test_collect_same_rule_twice 钉住本次改动的核心场景：同一个 program+prefix 被
+   一笔交易里的两条指令调用、账户不同。
+
+   平铺记录时代这只能表达成「一条规则 + 账户并集」，消费侧靠「键数多于位号数」猜
+   有没有第二份实例，猜错就刷新错池。实例化之后是两条实例共用一条规则：各自的账户
+   段记在索引表里，共享账户（程序级配置这类）在账户表里只占一格。
+
+   这条用例同时是 `arbfilter_rule_push` 那个旧 bug 的钉子：它曾经在规则重复时返回
+   「现有条数」而不是已有下标，于是第二条实例的 rule_idx 越界、读者只能当成 NONE。 */
+
+static void
+test_collect_same_rule_twice( void * mem ) {
+  fd_arbfilter_shmem_t * f = fd_arbfilter_join( fd_arbfilter_new( mem ) );
+  FD_TEST( f );
+
+  uchar prog[ 32UL ];
+  test_key( prog, 91UL, 6U );
+  uchar pfx7[ 1UL ] = { 0x07U };
+
+  /* 一条规则：位图选指令的第 0 与第 2 个账户。 */
+  fd_arbfilter_prog_ent_t ent[ 1UL ];
+  test_prog_ent_bm( &ent[ 0 ], prog, 1U, pfx7, (1UL<<0)|(1UL<<2) );
+  FD_TEST( fd_arbfilter_prog_set( f, 1UL, ent )==0 );
+
+  enum { ACC_CNT = 6UL };
+  uchar accs[ ACC_CNT ][ 32UL ];
+  for( ulong i=0UL; i<ACC_CNT; i++ ) test_key( accs[ i ], 120UL+i, 6U );
+  memcpy( accs[ 5 ], prog, 32UL );
+
+  /* 两条指令同程序同前缀、映射不同：
+       第一条 位0→accs[0]，位2→accs[2]
+       第二条 位0→accs[3]，位2→accs[2]（accs[2] 是共享账户） */
+  fd_txn_instr_trace_t trace[ 2UL ];
+  uchar map_a[ 3UL ] = { 0U, 1U, 2U };
+  uchar map_b[ 3UL ] = { 3U, 1U, 2U };
+  test_trace      ( &trace[ 0 ], 5UL, 1U, pfx7 );
+  test_trace_accts( &trace[ 0 ], 3UL, map_a );
+  test_trace      ( &trace[ 1 ], 5UL, 1U, pfx7 );
+  test_trace_accts( &trace[ 1 ], 3UL, map_b );
+
+  fd_arbfilter_rule_t rules[ FD_ARBNOTIFY_RULE_MAX ];
+  fd_arbfilter_hit_t  hits [ FD_ARBNOTIFY_HIT_MAX  ];
+  uchar               keys   [ FD_ARBNOTIFY_KEY_MAX ][ 32UL ];
+  uchar               indices[ FD_ARBNOTIFY_IDX_MAX  ];
+  ulong               rule_cnt = 0UL;
+  ulong               key_cnt  = 0UL;
+  ulong               hit_cnt  = 0UL;
+  ulong               idx_cnt  = 0UL;
+  int                 keys_trunc = 0;
+
+  ulong bits = fd_arbfilter_collect( f, (uchar const *)accs, ACC_CNT,
+                                     NULL, NULL, NULL, 1,
+                                     trace, 2UL, 0,
+                                     rules, &rule_cnt, FD_ARBNOTIFY_RULE_MAX,
+                                     keys, &key_cnt, FD_ARBNOTIFY_KEY_MAX,
+                                     indices, &idx_cnt, FD_ARBNOTIFY_IDX_MAX,
+                                     hits, &hit_cnt, FD_ARBNOTIFY_HIT_MAX,
+                                     &keys_trunc );
+  FD_TEST( bits==FD_ARBFILTER_BIT_PROG_PREFIX );
+  FD_TEST( keys_trunc==0 );
+
+  /* 一条规则、两条实例。 */
+  FD_TEST( rule_cnt==1UL );
+  FD_TEST( hit_cnt==2UL );
+  FD_TEST( hits[ 0 ].rule_idx==0U );   /* 旧 bug：这里会是 1（越界）→ 读者当成 NONE */
+  FD_TEST( hits[ 1 ].rule_idx==0U );
+  FD_TEST( hits[ 0 ].idx_off==0U && hits[ 0 ].idx_len==2U );
+  FD_TEST( hits[ 1 ].idx_off==2U && hits[ 1 ].idx_len==2U );
+
+  /* 账户表：accs[0]、accs[2]、accs[3]；共享的 accs[2] 只占一格。 */
+  FD_TEST( key_cnt==3UL );
+  FD_TEST( !memcmp( keys[ 0 ], accs[ 0 ], 32UL ) );
+  FD_TEST( !memcmp( keys[ 1 ], accs[ 2 ], 32UL ) );
+  FD_TEST( !memcmp( keys[ 2 ], accs[ 3 ], 32UL ) );
+
+  /* 两条实例各自指回共享格 1。 */
+  FD_TEST( idx_cnt==4UL );
+  FD_TEST( indices[ 0 ]==0U && indices[ 1 ]==1U );
+  FD_TEST( indices[ 2 ]==2U && indices[ 3 ]==1U );
+
+  /* 记录上同样是两条实例，且归属都落在规则 0 上。 */
+  uchar rec_mem[ sizeof(fd_arbnotify_t) ] __attribute__((aligned(alignof(fd_arbnotify_t))));
+  fd_arbnotify_t * rec = fd_arbnotify_fill( (fd_arbnotify_t *)rec_mem,
+                                            3UL, 3UL, 3UL, 1U, 2U, (ushort)bits,
+                                            NULL,
+                                            (uchar const *)keys, key_cnt,
+                                            indices, idx_cnt,
+                                            hits, hit_cnt,
+                                            rules, rule_cnt,
+                                            keys_trunc );
+  FD_TEST( rec->hit_cnt==2U && rec->rule_cnt==1U );
+  FD_TEST( rec->hits[ 0 ].rule_idx==0U && rec->hits[ 1 ].rule_idx==0U );
+  FD_TEST( rec->hits[ 1 ].idx_off==2U && rec->hits[ 1 ].idx_len==2U );
+  FD_TEST( rec->indices[ 3 ]==1U );
+}
+
 /* test_collect_rules_full 覆盖「命中的规则比记录装得下的多」（rules_cap 小于
    命中规则数）：规则列表只留前几条，但账户一个都不能丢——它们照样进 keys、
    归属标 NONE，并用 keys_trunc 把「归属不全」告诉读者。 */
@@ -1481,6 +1577,7 @@ main( int     argc,
   test_match           ( mem );
   test_match_acc_fallback( mem );
   test_collect_prog_bitmap( mem );
+  test_collect_same_rule_twice( mem );
   test_collect_rules_full( mem );
   test_collect_acc_keys( mem );
   test_collect_many_accounts( mem );

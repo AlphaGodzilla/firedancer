@@ -501,7 +501,8 @@ arbfilter_committable( uchar const * writable,
    已收过的 key 不重复追加，而是返回它**原来的位置**——索引表要指回账户表，
    共享账户（程序级配置、mint）在两条实例里必须指到同一格。emitted 是「按交易
    账户下标已收过」的 u64 位图（位图选出的账户与热账户表路径都按交易账户下标
-   定位，因此同一张位图够用）；命中位图或下标 >=64 时按 32 字节逐条比较定位，
+   定位，因此同一张位图够用）；pos[] 是配套的「交易账户下标 → keys 下标」位置表
+   （64 条），重复账户因此不必线性扫描。下标 >=64 时按 32 字节逐条比较定位，
    上限是 keys_cap 条。 */
 
 static inline ulong
@@ -511,19 +512,23 @@ arbfilter_key_take( uchar      (* keys)[ 32UL ],
                     int *        truncated,
                     uchar const * accs,
                     ulong        tx_idx,
-                    ulong *      emitted ) {
+                    ulong *      emitted,
+                    uchar *      pos ) {
   uchar const * key = accs + tx_idx*32UL;
 
   if( FD_LIKELY( tx_idx<64UL ) ) {
     ulong mask = 1UL<<tx_idx;
-    if( FD_UNLIKELY( !( *emitted & mask ) ) ) {
-      if( FD_UNLIKELY( *cnt>=cap ) ) { if( truncated ) *truncated = 1; return ULONG_MAX; }
-      fd_memcpy( keys[ *cnt ], key, 32UL );
-      *emitted |= mask;
-      return ( *cnt )++;
-    }
+    /* pos[] 记「交易账户下标 → keys 下标」，重复账户因此是 O(1) 的：共享的程序
+       级账户在两条指令的实例里都会被引用，这条分支在真实交易里天天走。 */
+    if( FD_UNLIKELY( *emitted & mask ) ) return (ulong)pos[ tx_idx ];
+    if( FD_UNLIKELY( *cnt>=cap ) ) { if( truncated ) *truncated = 1; return ULONG_MAX; }
+    fd_memcpy( keys[ *cnt ], key, 32UL );
+    pos[ tx_idx ] = (uchar)( *cnt );
+    *emitted |= mask;
+    return ( *cnt )++;
   }
 
+  /* 下标 >=64（账户锁上限抬高后的路径）：没有位置表可用，按 32 字节逐条定位。 */
   for( ulong i=0UL; i<*cnt; i++ ) if( FD_UNLIKELY( fd_memeq( keys[ i ], key, 32UL ) ) ) return i;
   if( FD_UNLIKELY( *cnt>=cap ) ) { if( truncated ) *truncated = 1; return ULONG_MAX; }
   fd_memcpy( keys[ *cnt ], key, 32UL );
@@ -566,9 +571,15 @@ static inline void
 arbfilter_hit_close( fd_arbfilter_hit_t * hits,
                      ulong                hit_at,
                      ulong                idx_off,
-                     ulong                idx_n ) {
-  hits[ hit_at ].idx_off = (uchar)idx_off;
-  hits[ hit_at ].idx_len = (uchar)( idx_n - idx_off );
+                     ulong                idx_n,
+                     int *                truncated ) {
+  /* idx_off / idx_len 是 uchar：调用方给 idx_cap > 256 时段起点会回绕成错段，
+     因此这里按 255 截断并置位，不写一个读者会误解的段。 */
+  ulong off = fd_ulong_min( idx_off,        255UL );
+  ulong len = fd_ulong_min( idx_n-idx_off,  255UL );
+  if( FD_UNLIKELY( off!=idx_off || len!=idx_n-idx_off ) ) { if( truncated ) *truncated = 1; }
+  hits[ hit_at ].idx_off = (uchar)off;
+  hits[ hit_at ].idx_len = (uchar)len;
 }
 
 /* fd_arbfilter_collect 用过滤器判定一笔已经执行完的交易，返回
@@ -596,8 +607,9 @@ arbfilter_hit_close( fd_arbfilter_hit_t * hits,
        选中的账户依次写进 indices[…]（每个字节是 keys[] 的下标）。同一条规则被两
        条指令命中就是两条实例，各自带自己的账户；共享账户在 keys[] 里只占一格，
        两条实例都指回它。热账户表路径只有一条实例，rule_idx 为 NONE，引用全部会
-       被提交的账户。三张表必须同时给（keys+indices+hits），否则不收集账户——只
-       给 keys 无法表达分组。三条计数任一装不下都置截断。
+       被提交的账户。只给 keys 时账户照收但不记录实例（keys 与 indices+hits 是两
+       个独立开关：没有 indices+hits 就没有分组信息，对应计数保持 0）。四条计数
+       任一装不下都置截断。
 
    判定分两段，顺序即短路顺序：
 
@@ -678,6 +690,8 @@ fd_arbfilter_collect( fd_arbfilter_shmem_t const *  filter,
   ulong hit_n     = 0UL;   /* hits[] 中的有效条数 */
   int   truncated = 0;
   ulong emitted   = 0UL;   /* 已收过的交易账户下标位图 */
+  uchar pos[ 64UL ];       /* 交易账户下标 → keys 下标，重复账户 O(1) 定位 */
+  fd_memset( pos, 0, sizeof(pos) );
 
   /* 收集账户只看 keys；实例与索引表可以不给（只关心账户并集、不关心分组的调用
      方）。给了 indices+hits 才会把每条命中指令的账户段记下来——只给 keys 表达不
@@ -739,12 +753,12 @@ fd_arbfilter_collect( fd_arbfilter_shmem_t const *  filter,
       if( FD_UNLIKELY( b>=n ) ) { bits |= FD_ARBFILTER_BIT_BM_OOR; continue; }
       ulong tx_idx = (ulong)rec->acct[ b ];
       if( FD_UNLIKELY( tx_idx>=acc_cnt ) ) continue;
-      ulong key_idx = arbfilter_key_take( keys, &key_n, keys_cap, &truncated, accs, tx_idx, &emitted );
+      ulong key_idx = arbfilter_key_take( keys, &key_n, keys_cap, &truncated, accs, tx_idx, &emitted, pos );
       if( FD_UNLIKELY( key_idx==ULONG_MAX ) ) continue;          /* 账户表满 */
       if( FD_LIKELY( grouping ) ) arbfilter_index_push( indices, &idx_n, idx_cap, &truncated, key_idx );
     }
 
-    if( FD_LIKELY( hit_at!=ULONG_MAX ) ) arbfilter_hit_close( hits, hit_at, idx_off, idx_n );
+    if( FD_LIKELY( hit_at!=ULONG_MAX ) ) arbfilter_hit_close( hits, hit_at, idx_off, idx_n, &truncated );
   }
 
   /* 第二段：热账户表，只在第 1 段没有任何命中时探测；命中后带出这笔交易会被
@@ -777,11 +791,11 @@ fd_arbfilter_collect( fd_arbfilter_shmem_t const *  filter,
         ulong idx_off = idx_n;
         for( ulong i=0UL; i<acc_cnt; i++ ) {
           if( FD_LIKELY( !arbfilter_committable( writable, touched, acquired, commit_ok, i ) ) ) continue;
-          ulong key_idx = arbfilter_key_take( keys, &key_n, keys_cap, &truncated, accs, i, &emitted );
+          ulong key_idx = arbfilter_key_take( keys, &key_n, keys_cap, &truncated, accs, i, &emitted, pos );
           if( FD_UNLIKELY( key_idx==ULONG_MAX ) ) continue;      /* 账户表满 */
           if( FD_LIKELY( grouping ) ) arbfilter_index_push( indices, &idx_n, idx_cap, &truncated, key_idx );
         }
-        if( FD_LIKELY( hit_at!=ULONG_MAX ) ) arbfilter_hit_close( hits, hit_at, idx_off, idx_n );
+        if( FD_LIKELY( hit_at!=ULONG_MAX ) ) arbfilter_hit_close( hits, hit_at, idx_off, idx_n, &truncated );
       }
     }
   }
