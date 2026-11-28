@@ -624,6 +624,25 @@ fd_quic_reconstruct_pkt_num( ulong pktnum_comp,
   return candidate_pn;
 }
 
+/* fd_quic_pkt_num_rx records receipt of pkt_number in pn_space.  Returns
+   1 if it was already received or is too old to tell (RFC 9000 s12.3). */
+static int
+fd_quic_pkt_num_rx( fd_quic_conn_t * conn,
+                    uint             pn_space,
+                    ulong            pkt_number ) {
+  ulong exp = conn->exp_pkt_number[ pn_space ];
+  if( FD_LIKELY( pkt_number>=exp ) ) {
+    ulong shift = pkt_number+1UL-exp;
+    conn->rx_pn_mask    [ pn_space ] = fd_ulong_if( shift<64UL, conn->rx_pn_mask[ pn_space ]<<( shift&63UL ), 0UL ) | 1UL;
+    conn->exp_pkt_number[ pn_space ] = pkt_number+1UL;
+    return 0;
+  }
+  ulong age = exp-1UL-pkt_number;
+  if( FD_UNLIKELY( age>=64UL || fd_ulong_extract_bit( conn->rx_pn_mask[ pn_space ], (int)age ) ) ) return 1;
+  conn->rx_pn_mask[ pn_space ] = fd_ulong_set_bit( conn->rx_pn_mask[ pn_space ], (int)age );
+  return 0;
+}
+
 /* fd_quic_svc_prep_schedule sets conn->svc_meta.next_timeout to
    min of current and provided expiry time. */
 static inline void
@@ -1366,6 +1385,65 @@ fd_quic_send_retry( fd_quic_t *               quic,
   return 0UL;
 }
 
+/* fd_quic_send_invalid_token answers a post-Retry Initial whose token
+   expired with a stateless Initial CONNECTION_CLOSE(INVALID_TOKEN), so
+   the client fails the dial at once and redials for a fresh Retry
+   (RFC 9000 8.1.2).  The keys come from the DCID the client used. */
+
+static void
+fd_quic_send_invalid_token( fd_quic_t *               quic,
+                            fd_quic_pkt_t *           pkt,
+                            fd_quic_conn_id_t const * dcid,
+                            fd_quic_conn_id_t const * peer_scid ) {
+  fd_quic_state_t * state = fd_quic_get_state( quic );
+
+  fd_quic_crypto_secrets_t secrets[1];
+  fd_quic_crypto_keys_t    keys[1];
+  fd_quic_gen_initial_secrets( secrets, dcid->conn_id, dcid->sz, /* is_server */ 1 );
+  fd_quic_gen_keys( keys, secrets->secret[ fd_quic_enc_level_initial_id ][ 1 ] );
+
+  uchar plain[ 64 ];
+  ulong our_cid = fd_quic_rng_ulong( state );
+  fd_quic_initial_t initial = {
+    .h0              = fd_quic_initial_h0( 3 ), /* 4 byte pkt num */
+    .version         = 1,
+    .dst_conn_id_len = peer_scid->sz,
+    .src_conn_id_len = FD_QUIC_CONN_ID_SZ,
+    .len             = 0x3fff, /* 2 byte varint, patched below */
+    .pkt_num         = 0UL
+  };
+  fd_memcpy( initial.dst_conn_id, peer_scid->conn_id, peer_scid->sz );
+  FD_STORE( ulong, initial.src_conn_id, our_cid );
+  ulong hdr_sz = fd_quic_encode_initial( plain, sizeof(plain), &initial );
+  if( FD_UNLIKELY( hdr_sz==FD_QUIC_PARSE_FAIL ) ) return;
+
+  /* CONNECTION_CLOSE, padded so the header protection sample exists */
+  fd_quic_conn_close_0_frame_t frame = { .error_code = FD_QUIC_CONN_REASON_INVALID_TOKEN };
+  ulong frame_sz = fd_quic_encode_conn_close_0_frame( plain+hdr_sz, sizeof(plain)-hdr_sz, &frame );
+  if( FD_UNLIKELY( frame_sz==FD_QUIC_PARSE_FAIL ) ) return;
+  ulong payload_sz = fd_ulong_max( frame_sz, FD_QUIC_CRYPTO_SAMPLE_SZ );
+  fd_memset( plain+hdr_sz+frame_sz, 0, payload_sz-frame_sz ); /* PADDING frames */
+  uint len = 4U + (uint)payload_sz + FD_QUIC_CRYPTO_TAG_SZ;
+  FD_STORE( ushort, plain+hdr_sz-6UL, fd_ushort_bswap( (ushort)( 0x4000U|len ) ) );
+
+  uchar out[ 128 ];
+  ulong out_sz = sizeof(out);
+#if FD_QUIC_DISABLE_CRYPTO
+  (void)keys;
+  out_sz = hdr_sz+payload_sz;
+  fd_memcpy( out, plain, out_sz );
+  memset( out+out_sz, 0, FD_QUIC_CRYPTO_TAG_SZ ); /* MAC tag */
+  out_sz += FD_QUIC_CRYPTO_TAG_SZ;
+#else
+  if( FD_UNLIKELY( fd_quic_crypto_encrypt( out, &out_sz, plain, hdr_sz, plain+hdr_sz, payload_sz, keys, keys, 0UL )!=FD_QUIC_SUCCESS ) ) return;
+#endif
+
+  uchar * tx_ptr = out + out_sz;
+  fd_quic_tx_buffered_raw( quic, &tx_ptr, out, &pkt->ip4->net_id,
+                           pkt->ip4->saddr, pkt->udp->net_sport,
+                           pkt->ip4->daddr, pkt->udp->net_dport );
+}
+
 /* fd_quic_tls_hs_cache_evict evicts the oldest tls_hs if it's exceeded its ttl
    Assumes cache is non-empty
    and returns 1 if evicted, otherwise returns 0. */
@@ -1530,7 +1608,13 @@ fd_quic_handle_v1_initial( fd_quic_t *               quic,
         int retry_ok = fd_quic_retry_server_verify( pkt, initial, &odcid, &scid, state->retry_secret, state->retry_iv, state->now, quic->config.retry_ttl );
         if( FD_UNLIKELY( retry_ok!=FD_QUIC_SUCCESS ) ) {
           metrics->conn_err_retry_fail_cnt++;
-          /* No need to set conn error, no conn object exists */
+          /* No conn object exists.  A token we issued that expired gets a
+             stateless close, so the client redials instead of probing
+             with it until its handshake times out. */
+          if( retry_ok==FD_QUIC_RETRY_EXPIRED ) {
+            metrics->conn_err_retry_expired_cnt++;
+            fd_quic_send_invalid_token( quic, pkt, dcid, peer_scid );
+          }
           return FD_QUIC_PARSE_FAIL;
         };
       }
@@ -1612,6 +1696,12 @@ fd_quic_handle_v1_initial( fd_quic_t *               quic,
   pkt->pkt_number = pkt_number;
 
   if( FD_UNLIKELY( body_sz < pkt_number_sz + FD_QUIC_CRYPTO_TAG_SZ ) ) {
+    return FD_QUIC_PARSE_FAIL;
+  }
+
+  /* Reject frame-less packets before allocating state (RFC 9000 §12.4). */
+  if( FD_UNLIKELY( body_sz == pkt_number_sz + FD_QUIC_CRYPTO_TAG_SZ ) ) {
+    if( conn ) fd_quic_conn_error( conn, FD_QUIC_CONN_REASON_PROTOCOL_VIOLATION, __LINE__ );
     return FD_QUIC_PARSE_FAIL;
   }
 
@@ -1776,6 +1866,11 @@ fd_quic_handle_v1_initial( fd_quic_t *               quic,
     conn->established = 1;
   }
 
+  if( FD_UNLIKELY( fd_quic_pkt_num_rx( conn, 0U, pkt_number ) ) ) {
+    quic->metrics.pkt_dup_cnt++;
+    return FD_QUIC_PARSE_FAIL;
+  }
+
   /* handle frames */
   ulong         payload_off = pn_offset + pkt_number_sz;
   uchar const * frame_ptr   = cur_ptr + payload_off;
@@ -1806,9 +1901,6 @@ fd_quic_handle_v1_initial( fd_quic_t *               quic,
   /* update last activity */
   conn->last_activity = state->now;
   conn->flags &= ~( FD_QUIC_CONN_FLAGS_PING_SENT | FD_QUIC_CONN_FLAGS_PING );
-
-  /* update expected packet number */
-  conn->exp_pkt_number[0] = fd_ulong_max( conn->exp_pkt_number[0], pkt_number+1UL );
 
   /* insert into service queue */
   fd_quic_svc_prep_schedule( conn, state->now );
@@ -1923,10 +2015,22 @@ fd_quic_handle_v1_handshake(
     return FD_QUIC_PARSE_FAIL;
   }
 
+  if( FD_UNLIKELY( fd_quic_pkt_num_rx( conn, 1U, pkt_number ) ) ) {
+    quic->metrics.pkt_dup_cnt++;
+    return FD_QUIC_PARSE_FAIL;
+  }
+
   /* handle frames */
   ulong         payload_off = pn_offset + pkt_number_sz;
   uchar const * frame_ptr   = cur_ptr + payload_off;
   ulong         frame_sz    = body_sz - pkt_number_sz - FD_QUIC_CRYPTO_TAG_SZ; /* total size of all frames in packet */
+
+  /* Reject frame-less packets (RFC 9000 §12.4). */
+  if( FD_UNLIKELY( frame_sz==0UL ) ) {
+    fd_quic_conn_error( conn, FD_QUIC_CONN_REASON_PROTOCOL_VIOLATION, __LINE__ );
+    return FD_QUIC_PARSE_FAIL;
+  }
+
   while( frame_sz != 0UL ) {
     rc = fd_quic_handle_v1_frame( quic,
                                   conn,
@@ -1961,9 +2065,6 @@ fd_quic_handle_v1_handshake(
   /* update last activity */
   conn->last_activity = fd_quic_get_state( quic )->now;
   conn->flags &= ~( FD_QUIC_CONN_FLAGS_PING_SENT | FD_QUIC_CONN_FLAGS_PING );
-
-  /* update expected packet number */
-  conn->exp_pkt_number[1] = fd_ulong_max( conn->exp_pkt_number[1], pkt_number+1UL );
 
   /* return number of bytes consumed */
   return tot_sz;
@@ -2133,6 +2234,13 @@ fd_quic_handle_v1_one_rtt( fd_quic_t *      quic,
     return FD_QUIC_PARSE_FAIL;
   }
 
+  /* RFC 9001 Section 5.7: A server MUST NOT process incoming 1-RTT
+     protected packets before the TLS handshake is complete. */
+  if( FD_UNLIKELY( !conn->handshake_complete ) ) {
+    quic->metrics.pkt_no_key_cnt[ fd_quic_enc_level_appdata_id ]++;
+    return FD_QUIC_PARSE_FAIL;
+  }
+
   if( FD_UNLIKELY( tot_sz < (1+FD_QUIC_CONN_ID_SZ+1) ) ) {
     /* One-RTT header: 1 byte
        DCID:           FD_QUIC_CONN_ID_SZ
@@ -2189,6 +2297,11 @@ fd_quic_handle_v1_one_rtt( fd_quic_t *      quic,
   /* set packet number on the context */
   pkt->pkt_number = pkt_number;
 
+  if( FD_UNLIKELY( fd_quic_pkt_num_rx( conn, 2U, pkt_number ) ) ) {
+    quic->metrics.pkt_dup_cnt++;
+    return FD_QUIC_PARSE_FAIL;
+  }
+
   if( !current_key_phase ) {
     /* Decryption succeeded.  Commit the key phase update and throw
        away the old keys.  (May cause a few decryption failures if old
@@ -2202,6 +2315,13 @@ fd_quic_handle_v1_one_rtt( fd_quic_t *      quic,
   ulong         payload_sz  = tot_sz - pn_offset - pkt_number_sz; /* includes auth tag */
   if( FD_UNLIKELY( payload_sz<FD_QUIC_CRYPTO_TAG_SZ ) ) return FD_QUIC_PARSE_FAIL;
   ulong         frame_sz    = payload_sz - FD_QUIC_CRYPTO_TAG_SZ; /* total size of all frames in packet */
+
+  /* Reject frame-less packets (RFC 9000 §12.4). */
+  if( FD_UNLIKELY( frame_sz==0UL ) ) {
+    fd_quic_conn_error( conn, FD_QUIC_CONN_REASON_PROTOCOL_VIOLATION, __LINE__ );
+    return FD_QUIC_PARSE_FAIL;
+  }
+
   while( frame_sz != 0UL ) {
     ulong rc = fd_quic_handle_v1_frame(
         quic, conn, pkt, FD_QUIC_PKT_TYPE_ONE_RTT,
@@ -2225,9 +2345,6 @@ fd_quic_handle_v1_one_rtt( fd_quic_t *      quic,
 
   /* update last activity */
   conn->last_activity = state->now;
-
-  /* update expected packet number */
-  conn->exp_pkt_number[2] = fd_ulong_max( conn->exp_pkt_number[2], pkt_number+1UL );
 
   return tot_sz;
 }
@@ -2561,6 +2678,8 @@ fd_quic_process_packet_impl( fd_quic_t * quic,
 
     /* multiple QUIC packets in a UDP packet */
     /* shortest valid quic payload? */
+    uchar const * dcid0    = cur_ptr+6;
+    ulong         dcid0_sz = cur_ptr[5];
     ulong pkt_idx;
     for( pkt_idx=0UL; pkt_idx<FD_QUIC_PKT_COALESCE_LIMIT; pkt_idx++ ) {
       /* Are we done? Omit short packet handling that follows */
@@ -2585,6 +2704,13 @@ fd_quic_process_packet_impl( fd_quic_t * quic,
              all packets on a connection must be of the same version (5.2) */
         quic->metrics.pkt_quic_hdr_err_cnt++;
         FD_DEBUG( FD_LOG_DEBUG(( "Mixed QUIC versions in packet" )) );
+        return;
+      }
+
+      /* RFC 9000 Section 12.2: ignore coalesced packets with a different DCID */
+      if( FD_UNLIKELY( cur_ptr[5]!=dcid0_sz || 6UL+dcid0_sz>cur_sz ||
+                       ( pkt_idx && memcmp( cur_ptr+6, dcid0, dcid0_sz ) ) ) ) {
+        quic->metrics.pkt_quic_hdr_err_cnt++;
         return;
       }
 
@@ -4551,6 +4677,7 @@ fd_quic_conn_create( fd_quic_t *               quic,
   rtt->min_rtt                   = FD_QUIC_INITIAL_RTT_US * 1e3f;
   rtt->var_rtt                   = FD_QUIC_INITIAL_RTT_US * 1e3f * 0.5f;
   conn->rtt_period_ns            = FD_QUIC_RTT_PERIOD_US  * 1e3f;
+  conn->last_ack                 = state->now;
 
   /* idle timeout */
   conn->idle_timeout_ns      = config->idle_timeout;
@@ -4916,7 +5043,7 @@ fd_quic_reclaim_pkt_meta( fd_quic_conn_t *     conn,
           /* did they ack the first unacked byte? */
           if( FD_LIKELY( range.offset_lo == tx_tail ) ) {
             /* move tail to first unacked byte */
-            tx_tail = range.offset_hi;
+            tx_tail = fd_ulong_max( range.offset_hi, tx_tail );
             while( tx_tail < tx_sent ) {
               /* TODO - optimize this for larger strides */
               /* can we skip a whole byte? */

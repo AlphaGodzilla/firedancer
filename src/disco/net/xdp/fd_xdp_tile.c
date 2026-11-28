@@ -13,7 +13,6 @@
 #include <linux/if_xdp.h>
 #include <sys/epoll.h>
 
-#include "../../../discof/repair/fd_repair.h"
 #include "../../metrics/fd_metrics.h"
 #include "../../netlink/fd_netlink_tile.h" /* neigh4_solicit */
 #include "../../waker/fd_waker.h"
@@ -147,7 +146,7 @@ fd_net_flusher_inc( fd_net_flusher_t * flusher,
 
 /* fd_net_flusher_check returns 1 if a sendto() wakeup should be issued
    immediately.  now is a recent fd_tickcount() value.
-   If tx_ring_empty==0 then the kernel is caught up with the net tile
+   If tx_ring_empty!=0 then the kernel is caught up with the net tile
    on the XDP TX ring.  (Otherwise, the kernel is behind the net tile) */
 
 static inline int
@@ -468,8 +467,8 @@ during_housekeeping( fd_net_ctx_t * ctx ) {
 
   ctx->metrics.rx_busy_cnt = 0UL;
   ctx->metrics.rx_idle_cnt = 0UL;
-  ctx->metrics.tx_busy_cnt = 0UL;
   ctx->metrics.tx_idle_cnt = fd_seq_diff( ctx->free_tx.prod, ctx->free_tx.cons );
+  ctx->metrics.tx_busy_cnt = (long)ctx->free_tx.depth - ctx->metrics.tx_idle_cnt;
   for( uint j=0U; j<ctx->xsk_cnt; j++ ) {
     fd_xsk_t * xsk = &ctx->xsk[ j ];
     FD_COMPILER_MFENCE();
@@ -488,8 +487,6 @@ during_housekeeping( fd_net_ctx_t * ctx ) {
     FD_COMPILER_MFENCE();
     ctx->metrics.rx_busy_cnt += (long)(int)( xsk->ring_rx.cached_prod - xsk->ring_rx.cached_cons );
     ctx->metrics.rx_idle_cnt += (long)(int)( xsk->ring_fr.cached_prod - xsk->ring_fr.cached_cons );
-    ctx->metrics.tx_busy_cnt += (long)(int)( xsk->ring_tx.cached_prod - xsk->ring_tx.cached_cons );
-    ctx->metrics.tx_busy_cnt += (long)(int)( xsk->ring_cr.cached_prod - xsk->ring_cr.cached_cons );
   }
 
   if( now > ctx->next_xdp_stats_refresh ) {
@@ -552,7 +549,7 @@ net_tx_route( fd_net_ctx_t * ctx,
   if( netdev->dev_type==ARPHRD_LOOPBACK ) {
     /* Set Ethernet src and dst address to 00:00:00:00:00:00 */
     memset( route->mac_addrs, 0, 12UL );
-    ctx->tx_op.xsk_idx = XSK_IDX_LO;
+    ctx->tx_op.xsk_idx = if_idx==ctx->if_virt ? XSK_IDX_MAIN : XSK_IDX_LO;
     /* Set preferred src address to 127.0.0.1 if no bind address is set */
     if( !route->src_ip ) route->src_ip = FD_IP4_ADDR( 127,0,0,1 );
     return 1;
@@ -688,7 +685,7 @@ before_frag( fd_net_ctx_t * ctx,
 
   /* Allocate buffer for receive */
   ulong                alloc_seq = free->cons;
-  void *               frame     = (void *)free->queue[ alloc_seq % free->depth ];
+  void *               frame     = (void *)free->queue[ alloc_seq & (free->depth-1UL) ];
   free->cons = fd_seq_inc( alloc_seq, 1UL );
 
   ctx->tx_op.frame = frame;
@@ -873,7 +870,7 @@ net_rx_event( fd_net_ctx_t *      ctx,
   ulong const chunk = ctx->net.pkt_buf_chunk0 + (frame.addr >> FD_CHUNK_LG_SZ);
   ulong const tspub = (ulong)fd_frag_meta_ts_comp( fd_tickcount() );
   ulong       freed_chunk;
-  fd_net_rx_pkt( &ctx->net, stem, chunk, frame.len, tspub, &freed_chunk );
+  fd_net_rx_pkt( &ctx->net, stem, chunk, frame.addr & (FD_CHUNK_SZ-1UL), frame.len, tspub, &freed_chunk, NULL );
 
   FD_COMPILER_MFENCE();
   rx_ring->cached_cons = rx_seq+1U;
@@ -1006,7 +1003,7 @@ before_credit( fd_net_ctx_t *      ctx,
     *charge_busy = 1;
     fd_net_free_ring_t * free      = &ctx->free_tx;
     ulong                alloc_seq = free->prod;
-    free->queue[ alloc_seq % free->depth ] = (ulong)ctx->tx_op.frame;
+    free->queue[ alloc_seq & (free->depth-1UL) ] = (ulong)ctx->tx_op.frame;
     free->prod = fd_seq_inc( alloc_seq, 1UL );
     ctx->tx_op.frame = NULL;
   }
@@ -1149,6 +1146,9 @@ privileged_init( fd_topo_t const *      topo,
   ctx->free_tx.queue = free_tx;
   ctx->free_tx.depth = tile->xdp.free_ring_depth;
 
+  /* Firedancer requires the ring be a power of two. */
+  FD_TEST( fd_ulong_is_pow2( tile->xdp.free_ring_depth ) );
+
   /* Create and install XSKs */
 
   uint if_phys_if_idx = if_nametoindex( tile->xdp.if_phys );
@@ -1175,8 +1175,6 @@ privileged_init( fd_topo_t const *      topo,
     .umem_addr = umem,
     .frame_sz  = umem_frame_sz,
     .umem_sz   = umem_sz,
-
-    .core_dump = tile->xdp.xsk_core_dump,
   };
 
   fd_cstr_ncpy( params0.poll_mode, tile->xdp.poll_mode, sizeof(params0.poll_mode) );

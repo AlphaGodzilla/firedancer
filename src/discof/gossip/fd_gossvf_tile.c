@@ -47,9 +47,15 @@ struct peer {
 
 typedef struct peer peer_t;
 
-struct ping {
-  fd_pubkey_t pubkey;
+struct ping_key {
+  fd_pubkey_t   pubkey;
   fd_ip4_port_t addr;
+};
+
+typedef struct ping_key ping_key_t;
+
+struct ping {
+  ping_key_t key;
 
   struct {
     ulong prev;
@@ -102,13 +108,13 @@ typedef struct stake stake_t;
 #include "../../util/tmpl/fd_pool.c"
 
 #define MAP_NAME               ping_map
-#define MAP_KEY                pubkey
+#define MAP_KEY                key
 #define MAP_ELE_T              ping_t
-#define MAP_KEY_T              fd_pubkey_t
+#define MAP_KEY_T              ping_key_t
 #define MAP_PREV               map.prev
 #define MAP_NEXT               map.next
-#define MAP_KEY_EQ(k0,k1)      fd_pubkey_eq( k0, k1 )
-#define MAP_KEY_HASH(key,seed) fd_hash32( (key)->uc, (seed) )
+#define MAP_KEY_EQ(k0,k1)      ( fd_pubkey_eq( &(k0)->pubkey, &(k1)->pubkey ) && (k0)->addr.l==(k1)->addr.l )
+#define MAP_KEY_HASH(key,seed) fd_hash32( (key)->pubkey.uc, (seed)^(ulong)(key)->addr.l )
 #include "../../util/tmpl/fd_map_chain.c"
 
 #define POOL_NAME  stake_pool
@@ -612,14 +618,23 @@ check_duplicate_instance( fd_gossvf_tile_ctx_t *      ctx,
       FD_LOG_CRIT(( "unexpected message tag %u", view->tag ));
   }
 
+  long our_creation_nanos = ctx->instance_creation_wallclock_nanos;
   for( ulong i=0UL; i<values_len; i++ ) {
     fd_gossip_value_t const * value = &values[ i ];
     if( FD_UNLIKELY( value->tag!=FD_GOSSIP_VALUE_CONTACT_INFO ) ) continue;
 
-    if( FD_LIKELY( ctx->instance_creation_wallclock_nanos>=FD_MICRO_TO_NANOSEC( value->contact_info->outset ) ) ) continue;
-    if( FD_LIKELY( memcmp( ctx->identity_pubkey->uc, value->origin, 32UL ) ) ) continue;
-
-    FD_LOG_ERR(( "duplicate running instances of the same validator node, our timestamp: %ldns their timestamp: %ldns", ctx->instance_creation_wallclock_nanos, FD_MICRO_TO_NANOSEC( value->contact_info->outset ) ));
+    long their_creation_nanos = FD_MICRO_TO_NANOSEC( value->contact_info->outset );
+    if( FD_UNLIKELY( their_creation_nanos>our_creation_nanos &&
+                     !memcmp( ctx->identity_pubkey->uc, value->origin, 32UL ) ) ) {
+      fd_gossip_socket_t const * socket = &value->contact_info->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_GOSSIP ];
+      FD_LOG_ERR(( "duplicate running instances of the same validator node, our timestamp: %ldns their timestamp: %ldns. "
+                   "Another validator advertises this identity from gossip address " FD_IP4_ADDR_FMT ":%hu with a newer start time, so it keeps the "
+                   "identity and this validator exits.  If using failover, restart using  "
+                   "[failover.boot_to_standby] set or a junk [paths.identity_key], then use `firedancer failover promote`.  "
+                   "Check `firedancer get-identity` on both machines.",
+                   our_creation_nanos, their_creation_nanos,
+                   FD_IP4_ADDR_FMT_ARGS( socket->is_ipv6 ? 0U : socket->ip4 ), fd_ushort_bswap( socket->port ) ));
+    }
   }
 }
 
@@ -633,8 +648,8 @@ is_ping_active( fd_gossvf_tile_ctx_t *  ctx,
   if( FD_LIKELY( stake && stake->stake>=FD_GOSSIP_STAKED_THRESHOLD ) ) return 1;
 
   /* 2. If the node has actively ponged a ping, it is active */
-  ping_t * ping = ping_map_ele_query( ctx->ping_map, pubkey, NULL, ctx->pings );
-  return ping!=NULL && ping->addr.addr==addr.addr && ping->addr.port==addr.port;
+  ping_key_t key = { .pubkey = *pubkey, .addr = { .l = addr.l } };
+  return !!ping_map_ele_query_const( ctx->ping_map, &key, NULL, ctx->pings );
 }
 
 static int
@@ -763,7 +778,8 @@ handle_ping_update( fd_gossvf_tile_ctx_t *    ctx,
     FD_LOG_NOTICE(( "removing ping for %s (" FD_IP4_ADDR_FMT ":%hu) (%lu)", base58, FD_IP4_ADDR_FMT_ARGS( ping_update->gossip_addr.addr ), fd_ushort_bswap( ping_update->gossip_addr.port ), ctx->ping_cnt ));
 #endif
 
-    ping_t * ping = ping_map_ele_remove( ctx->ping_map, &ping_update->pubkey, NULL, ctx->pings );
+    ping_key_t key = { .pubkey = ping_update->pubkey, .addr = { .l = ping_update->gossip_addr.l } };
+    ping_t * ping = ping_map_ele_remove( ctx->ping_map, &key, NULL, ctx->pings );
     FD_TEST( ping );
     ping_pool_ele_release( ctx->pings, ping );
   } else {
@@ -772,11 +788,11 @@ handle_ping_update( fd_gossvf_tile_ctx_t *    ctx,
     FD_LOG_NOTICE(( "adding ping for %s (" FD_IP4_ADDR_FMT ":%hu) (%lu)", base58, FD_IP4_ADDR_FMT_ARGS( ping_update->gossip_addr.addr ), fd_ushort_bswap( ping_update->gossip_addr.port ), ctx->ping_cnt ));
 #endif
 
+    ping_key_t key = { .pubkey = ping_update->pubkey, .addr = { .l = ping_update->gossip_addr.l } };
     FD_TEST( ping_pool_free( ctx->pings ) );
-    FD_TEST( !ping_map_ele_query( ctx->ping_map, &ping_update->pubkey, NULL, ctx->pings ) );
+    FD_TEST( !ping_map_ele_query( ctx->ping_map, &key, NULL, ctx->pings ) );
     ping_t * ping = ping_pool_ele_acquire( ctx->pings );
-    ping->addr.l = ping_update->gossip_addr.l;
-    fd_memcpy( ping->pubkey.uc, ping_update->pubkey.uc, 32UL );
+    ping->key = key;
     ping_map_ele_insert( ctx->ping_map, ping, ctx->pings );
   }
 }

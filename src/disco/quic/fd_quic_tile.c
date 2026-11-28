@@ -165,9 +165,9 @@ metrics_write( fd_quic_ctx_t * ctx ) {
   FD_MCNT_SET( QUIC, TXN_OVERSIZE_DROPPED,      ctx->metrics.quic_txn_too_large );
 
   FD_MCNT_SET(   QUIC, PKT_RX,           ctx->quic->metrics.net_rx_pkt_cnt );
-  FD_MCNT_SET(   QUIC, PKT_RX_BYTES,     ctx->quic->metrics.net_rx_byte_cnt );
+  FD_MCNT_SET(   QUIC, PKT_RX_BYTES,     ctx->quic->metrics.net_rx_byte_cnt+sizeof(fd_eth_hdr_t)*ctx->quic->metrics.net_rx_pkt_cnt );
   FD_MCNT_SET(   QUIC, PKT_TX,           ctx->quic->metrics.net_tx_pkt_cnt );
-  FD_MCNT_SET(   QUIC, PKT_TX_BYTES,     ctx->quic->metrics.net_tx_byte_cnt );
+  FD_MCNT_SET(   QUIC, PKT_TX_BYTES,     ctx->quic->metrics.net_tx_byte_cnt+sizeof(fd_eth_hdr_t)*ctx->quic->metrics.net_tx_pkt_cnt );
   FD_MCNT_SET(   QUIC, RETRY_PKT_TX,     ctx->quic->metrics.retry_tx_cnt );
   FD_MGAUGE_ENUM_COPY( QUIC, CONN_USED, (ctx->quic->metrics.conn_state_cnt+1) ); /* skip FD_QUIC_CONN_STATE_INVALID (free slots) */
   FD_MGAUGE_SET( QUIC, CONN_FREE,     ctx->quic->limits.conn_cnt-ctx->quic->metrics.conn_alloc_cnt );
@@ -180,6 +180,7 @@ metrics_write( fd_quic_ctx_t * ctx ) {
 
   FD_MCNT_SET(   QUIC, CONN_NO_SLOT_REJECTED, ctx->quic->metrics.conn_err_no_slots_cnt );
   FD_MCNT_SET(   QUIC, CONN_RETRY_REJECTED,   ctx->quic->metrics.conn_err_retry_fail_cnt );
+  FD_MCNT_SET(   QUIC, CONN_RETRY_EXPIRED_REJECTED, ctx->quic->metrics.conn_err_retry_expired_cnt );
 
   FD_MCNT_ENUM_COPY( QUIC, PKT_DECRYPT_FAILED,  ctx->quic->metrics.pkt_decrypt_fail_cnt );
   FD_MCNT_ENUM_COPY( QUIC, PKT_NO_KEY_DROPPED,  ctx->quic->metrics.pkt_no_key_cnt );
@@ -191,6 +192,7 @@ metrics_write( fd_quic_ctx_t * ctx ) {
     [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_HEADER_INVALID_IDX       ] = ctx->quic->metrics.pkt_quic_hdr_err_cnt,
     [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_NET_HEADER_INVALID_IDX   ] = ctx->quic->metrics.pkt_net_hdr_err_cnt,
     [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_VERSION_UNSUPPORTED_IDX  ] = ctx->quic->metrics.pkt_verneg_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_DUPLICATE_IDX            ] = ctx->quic->metrics.pkt_dup_cnt,
   };
   FD_MCNT_ENUM_COPY( QUIC, PKT_DROPPED, pkt_drop );
   FD_MCNT_ENUM_COPY( QUIC, PKT_META_ACQUIRE_ATTEMPTED,        ctx->quic->metrics.frame_tx_alloc_cnt );
@@ -496,9 +498,9 @@ privileged_init( fd_topo_t const *      topo,
   ctx->keylog_fd = -1;
 
   if( 0!=strcmp( tile->quic.key_log_path, "" ) ) {
-    ctx->keylog_fd = open( tile->quic.key_log_path, O_WRONLY|O_CREAT|O_APPEND, 0644 );
+    ctx->keylog_fd = open( tile->quic.key_log_path, O_WRONLY|O_CREAT|O_APPEND, 0600 );
     if( FD_UNLIKELY( ctx->keylog_fd<0 ) ) {
-      FD_LOG_ERR(( "open(%s, O_WRONLY|O_CREAT|O_APPEND, 0644) failed (%i-%s)",
+      FD_LOG_ERR(( "open(%s, O_WRONLY|O_CREAT|O_APPEND, 0600) failed (%i-%s)",
                    tile->quic.key_log_path, errno, fd_io_strerror( errno ) ));
     }
     fd_io_buffered_ostream_init( &ctx->keylog_stream, ctx->keylog_fd, ctx->keylog_buf, sizeof(ctx->keylog_buf) );
@@ -534,10 +536,6 @@ unprivileged_init( fd_topo_t const *      topo,
 
   if( FD_UNLIKELY( tile->in_cnt==0 ) ) {
     FD_LOG_ERR(( "quic tile has no input links" ));
-  }
-  if( FD_UNLIKELY( tile->in_cnt > FD_QUIC_TILE_IN_MAX ) ) {
-    FD_LOG_ERR(( "quic tile has too many input links (%lu), max %lu",
-                 tile->in_cnt, FD_QUIC_TILE_IN_MAX ));
   }
 
   if( FD_UNLIKELY( tile->out_cnt!=2UL ||

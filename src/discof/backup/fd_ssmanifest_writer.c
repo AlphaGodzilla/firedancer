@@ -1,6 +1,5 @@
 #include "fd_ssmanifest_writer.h"
 #include "../../flamenco/runtime/fd_system_ids.h"
-#include "../../flamenco/runtime/sysvar/fd_sysvar_epoch_schedule.h"
 #include "../../flamenco/runtime/program/vote/fd_vote_state_versioned.h"
 #include "../../ballet/bls/fd_bls.h"
 
@@ -52,9 +51,10 @@ epoch_stakes_iter_kind( fd_bank_t const * bank,
 static fd_epoch_credits_t const *
 find_epoch_credits( fd_bank_t *          bank,
                     fd_pubkey_t const * pubkey ) {
-  ulong epoch_credits_len = *fd_bank_epoch_credits_len( bank );
+  ulong                      epoch_credits_len;
+  fd_epoch_credits_t const * epoch_credits_arr = fd_epoch_credits_store_peek( fd_bank_epoch_credits( bank ), bank->epoch_credits_fork_id, &epoch_credits_len );
   for( ulong i=0UL; i<epoch_credits_len; i++ ) {
-    fd_epoch_credits_t const * epoch_credits = &fd_bank_epoch_credits( bank )[ i ];
+    fd_epoch_credits_t const * epoch_credits = &epoch_credits_arr[ i ];
     if( fd_memeq( epoch_credits->pubkey, pubkey, sizeof(fd_pubkey_t) ) ) return epoch_credits;
   }
   return NULL;
@@ -85,7 +85,7 @@ fd_ssmanifest_writer_init( fd_ssmanifest_writer_t * enc,
   enc->total_stake = 0UL;
 
   fd_vote_stakes_t * vote_stakes = fd_bank_vote_stakes( bank );
-  ulong              fork_id     = bank->vote_stakes_fork_id;
+  ushort             fork_id     = bank->vote_stakes_fork_id;
   ulong              epoch_cnt   = fd_ulong_min( bank->f.epoch, 3UL ) + 2UL;
   for( ulong epoch_idx=0UL; epoch_idx<epoch_cnt; epoch_idx++ ) {
     fd_ssmanifest_epoch_map_t * map = &enc->epoch_map[ epoch_idx ];
@@ -102,8 +102,11 @@ fd_ssmanifest_writer_init( fd_ssmanifest_writer_t * enc,
          !fd_vote_stakes_iter_done( vote_stakes, fork_id, iter_kind, iter );
          fd_vote_stakes_iter_next( vote_stakes, fork_id, iter_kind, iter ) ) {
       fd_ssmanifest_epoch_vote_t * ele = &map->vote[ map->vote_cnt ];
-      fd_vote_stakes_iter_ele( vote_stakes, fork_id, iter_kind, iter, &ele->vote, &ele->node, &ele->stake,
-                               NULL, NULL, NULL, NULL, NULL, NULL, NULL );
+      fd_vote_stakes_ele_t vs_ele[1];
+      fd_vote_stakes_iter_ele( vote_stakes, fork_id, iter_kind, iter, vs_ele );
+      ele->vote  = vs_ele->pubkey;
+      ele->node  = vs_ele->node_account;
+      ele->stake = vs_ele->stake;
 
       ulong lamports;
       int   executable;

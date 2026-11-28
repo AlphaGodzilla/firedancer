@@ -29,6 +29,7 @@ class ClickHouseType(Enum):
     UInt128 = auto()
     Int64 = auto()
     Pubkey = auto()
+    LowCardinalityPubkey = auto()
     Hash = auto()
     Signature = auto()
     Bool = auto()
@@ -36,7 +37,6 @@ class ClickHouseType(Enum):
     String = auto()
     Bytes = auto()
     LowCardinalityString = auto()
-    Flatten = auto()
     Tuple = auto()
     Array = auto()
 
@@ -49,6 +49,7 @@ class ClickHouseType(Enum):
         "UInt128": "UInt128",
         "Int64": "Int64",
         "Pubkey": "Pubkey",
+        "LowCardinality(Pubkey)": "LowCardinalityPubkey",
         "Hash": "Hash",
         "Signature": "Signature",
         "Bool": "Bool",
@@ -56,7 +57,6 @@ class ClickHouseType(Enum):
         "String": "String",
         "Bytes": "Bytes",
         "LowCardinality(String)": "LowCardinalityString",
-        "Flatten": "Flatten",
         "Tuple": "Tuple",
         "Array": "Array",
     }
@@ -70,6 +70,7 @@ class ClickHouseType(Enum):
         "UInt128": "bytes",
         "Int64": "sint64",
         "Pubkey": "bytes",
+        "LowCardinalityPubkey": "bytes",
         "Hash": "bytes",
         "Signature": "bytes",
         "Bool": "bool",
@@ -77,7 +78,6 @@ class ClickHouseType(Enum):
         "String": "bytes",
         "Bytes": "bytes",
         "LowCardinalityString": "string",
-        "Flatten": None,
         "Tuple": None,
         "Array": None,
     }
@@ -108,7 +108,8 @@ class Field:
     dynamic: bool = False  # Array only: stored at the end of the C struct and
                            # shipped to the event tile at its used length
                            # rather than max_len capacity
-    field_number: Optional[int] = None  # provisional number of an addition;
+    field_number: Optional[int] = None  # pinned number of a backported field,
+                                        # or provisional number of an addition;
                                         # fields are otherwise positional
     deprecated: bool = False  # kept in place so later positions never shift;
                               # never encoded, absent from the C struct
@@ -122,7 +123,7 @@ class Schema:
     local: bool = False       # rendered by the event tile, never sent over a frag
     deprecated: bool = False  # no longer sent; proto message and server table stay
 
-_FIELD_KEYS = {"type", "description", "variants", "fields", "element", "max_len", "dynamic", "compression", "field_number", "deprecated"}
+_FIELD_KEYS = {"type", "description", "variants", "fields", "element", "max_len", "dynamic", "compression", "field_number", "deprecated", "renamed_from", "aliases"}
 
 # Event ids of frag-reported schemas fit the 8-bit type of FD_EVENT_SIG.
 # Local schemas use any protobuf field number; ids at or above
@@ -142,7 +143,7 @@ def parse_field(f: dict, shared_types: Dict[str, dict]) -> Field:
         return field
 
     fields = None
-    if f["type"] in ("Flatten", "Tuple"):
+    if f["type"] == "Tuple":
         fields = {k: parse_field(v, shared_types) for k, v in f["fields"].items()}
 
     element = parse_field(f["element"], shared_types) if f["type"] == "Array" else None
@@ -194,27 +195,36 @@ def live(fields: Dict[str, Field]) -> Dict[str, Field]:
 
 def has_provisional(fields: Dict[str, Field]) -> bool:
     for f in fields.values():
-        if f.field_number is not None: return True
+        if f.field_number is not None and f.field_number>=EVENT_ID_PROVISIONAL: return True
         inner = f.element if f.chtype == ClickHouseType.Array else f
         if inner.fields and has_provisional(inner.fields): return True
     return False
 
+def field_numbers(fields: Dict[str, Field]) -> List[int]:
+    """Proto field number of each field in order: positional, unless an
+    explicit field_number gives it."""
+    return [i if f.field_number is None else f.field_number for i, f in enumerate(fields.values(), 1)]
+
 def check_field_numbers(where: str, fields: Dict[str, Field]) -> None:
-    """Fields are numbered by position.  An explicit field_number is only a
-    provisional number (an addition not yet landed), trailing every
-    positional field so it shifts no position."""
+    """Fields are numbered by position.  An explicit field_number is either
+    pinned, below EVENT_ID_PROVISIONAL, for a field backported to a release
+    branch at a position its main number does not match, or provisional, an
+    addition not yet landed.  Either trails every positional field so it
+    shifts no position."""
     seen: Dict[int, str] = {}
-    for name, f in fields.items():
-        n = f.field_number
-        if n is None:
-            if seen:
-                raise SystemExit(f"ERROR: {where}.{name}: positional field after a provisional one")
+    explicit = False
+    for name, n in zip(fields, field_numbers(fields)):
+        f = fields[name]
+        if f.field_number is None:
+            if explicit:
+                raise SystemExit(f"ERROR: {where}.{name}: positional field after an explicit field_number")
         else:
-            if not (EVENT_ID_PROVISIONAL <= n <= PB_FIELD_NUMBER_MAX) or n in PB_RESERVED:
-                raise SystemExit(f"ERROR: {where}.{name}: explicit field_number {n} must be a provisional number (>= {EVENT_ID_PROVISIONAL})")
-            if n in seen:
-                raise SystemExit(f"ERROR: {where}: field_number {n} used by both {seen[n]} and {name}")
-            seen[n] = name
+            explicit = True
+            if not (1 <= n <= PB_FIELD_NUMBER_MAX) or n in PB_RESERVED:
+                raise SystemExit(f"ERROR: {where}.{name}: field_number {n} is not a valid protobuf field number")
+        if n in seen:
+            raise SystemExit(f"ERROR: {where}: field_number {n} used by both {seen[n]} and {name}")
+        seen[n] = name
         inner = f.element if f.chtype == ClickHouseType.Array else f
         if inner.fields:
             check_field_numbers(f"{where}.{name}", inner.fields)
@@ -224,7 +234,7 @@ def collect_nested_messages(fields: Dict[str, Field], prefix: str = "") -> List[
 
     for name, f in fields.items():
         inner = f.element if f.chtype == ClickHouseType.Array else f
-        if inner.chtype in (ClickHouseType.Flatten, ClickHouseType.Tuple):
+        if inner.chtype == ClickHouseType.Tuple:
             new_prefix = inner.shared_name or f"{prefix}{to_pascal_case(name)}"
             msgs.append((new_prefix, inner.fields, inner.description))
             msgs += collect_nested_messages(inner.fields, new_prefix)
@@ -234,15 +244,15 @@ def collect_nested_messages(fields: Dict[str, Field], prefix: str = "") -> List[
 def generate_message_fields(fields: Dict[str, Field], prefix: str = "") -> List[str]:
     lines = []
 
-    for i, (name, f) in enumerate(fields.items(), 1):
+    for n, (name, f) in zip(field_numbers(fields), fields.items()):
         inner = f.element if f.chtype == ClickHouseType.Array else f
-        if inner.chtype in (ClickHouseType.Flatten, ClickHouseType.Tuple) or inner.variants:
+        if inner.chtype == ClickHouseType.Tuple or inner.variants:
             proto_type = inner.shared_name or f"{prefix}{to_pascal_case(name)}"
         else:
             proto_type = inner.chtype.to_protobuf_type()
         label = "repeated " if f.chtype == ClickHouseType.Array else ""
         opt   = " [deprecated = true]" if f.deprecated else ""
-        lines += [f"  // {f.description}", f"  {label}{proto_type} {name} = {f.field_number or i}{opt};"]
+        lines += [f"  // {f.description}", f"  {label}{proto_type} {name} = {n}{opt};"]
 
     return lines
 
@@ -262,7 +272,7 @@ def generate_enums(fields: Dict[str, Field], prefix: str, generated: set) -> Lis
                 opt = " [deprecated = true]" if v.deprecated else ""
                 lines.append(f"  {ep}_{to_screaming_snake_case(vn)} = {i}{opt};  // {v.description}")
             lines += ["}", ""]
-        if inner.chtype in (ClickHouseType.Flatten, ClickHouseType.Tuple):
+        if inner.chtype == ClickHouseType.Tuple:
             nested_prefix = inner.shared_name or f"{prefix}{to_pascal_case(name)}"
             lines += generate_enums(inner.fields, nested_prefix, generated)
     return lines
@@ -298,10 +308,11 @@ def generate_protobuf(schemas: List[Schema]) -> str:
     return "\n".join(lines)
 
 _FIXED_BYTE_SZ = {
-    ClickHouseType.IPv6:      16,
-    ClickHouseType.Pubkey:    32,
-    ClickHouseType.Hash:      32,
-    ClickHouseType.Signature: 64,
+    ClickHouseType.IPv6:                 16,
+    ClickHouseType.Pubkey:               32,
+    ClickHouseType.LowCardinalityPubkey: 32,
+    ClickHouseType.Hash:                 32,
+    ClickHouseType.Signature:            64,
 }
 
 _SCALAR_C = {
@@ -319,20 +330,20 @@ def field_is_supported(f: Field) -> bool:
     """Whether the C codegen can emit a fixed-size struct + serializer for a
     field.  Variable-length types (Bytes/String/Array) are supported only when
     bounded by max_len.  An enum (LowCardinality(String)) is supported only at
-    the top level or as a Tuple/Flatten subfield, and only with variants:
+    the top level or as a Tuple subfield, and only with variants:
     variant-less enums have no C representation, and enum Array elements get
-    no C value defines.  Tuple/Flatten subfields and non-Tuple Array elements
+    no C value defines.  Tuple subfields and non-Tuple Array elements
     are otherwise limited to what the emitters actually handle: scalar or
     fixed-byte (a shape outside this set previously passed the gate and then
     crashed the emitters with a raw KeyError)."""
     _NON_LEAF = (ClickHouseType.String, ClickHouseType.Bytes,
-                 ClickHouseType.Flatten, ClickHouseType.Tuple, ClickHouseType.Array)
+                 ClickHouseType.Tuple, ClickHouseType.Array)
     _SUB_UNSUPPORTED = _NON_LEAF + (ClickHouseType.LowCardinalityString,)
     if f.chtype == ClickHouseType.LowCardinalityString:
         return f.variants is not None
     if f.chtype in (ClickHouseType.String, ClickHouseType.Bytes):
         return f.max_len is not None
-    if f.chtype in (ClickHouseType.Flatten, ClickHouseType.Tuple):
+    if f.chtype == ClickHouseType.Tuple:
         return all((sf.chtype == ClickHouseType.LowCardinalityString and sf.variants is not None) or
                    (sf.chtype not in _SUB_UNSUPPORTED and sf.variants is None)
                    for sf in f.fields.values())
@@ -340,7 +351,7 @@ def field_is_supported(f: Field) -> bool:
         if f.max_len is None:
             return False
         el = f.element
-        if el.chtype in (ClickHouseType.Flatten, ClickHouseType.Tuple):
+        if el.chtype == ClickHouseType.Tuple:
             return field_is_supported(el)
         return el.chtype not in _SUB_UNSUPPORTED and el.variants is None
     return True  # scalar or fixed-byte type
@@ -371,7 +382,7 @@ def scalar_max_encoded_sz(f: Field) -> int:
         return _PB_TAG_MAX + _PB_VARINT32 + 16
     if f.chtype in (ClickHouseType.Bytes, ClickHouseType.String):
         return _PB_TAG_MAX + _PB_VARINT32 + f.max_len
-    if f.chtype in (ClickHouseType.Tuple, ClickHouseType.Flatten):
+    if f.chtype == ClickHouseType.Tuple:
         body = sum(scalar_max_encoded_sz(sf) for sf in live(f.fields).values())
         return _PB_TAG_MAX + _PB_LP_RESERVE + body
     suffix = _SCALAR_C[f.chtype][1]
@@ -409,9 +420,9 @@ def c_tuple_name(schema_name: str, field_name: str) -> str:
     return f"fd_event_{schema_name}_{field_name}_t"
 
 def tuple_fields_of(f: Field) -> Optional[Dict[str, Field]]:
-    """If f (or its array element) is a Tuple/Flatten, return its fields."""
+    """If f (or its array element) is a Tuple, return its fields."""
     inner = f.element if f.chtype == ClickHouseType.Array else f
-    if inner.chtype in (ClickHouseType.Tuple, ClickHouseType.Flatten):
+    if inner.chtype == ClickHouseType.Tuple:
         return inner.fields
     return None
 
@@ -517,7 +528,7 @@ def generate_c_header(schemas: List[Schema]) -> str:
         # instead of full max_len capacity.
         def array_elem_decl(name, f):
             el = f.element
-            if el.chtype in (ClickHouseType.Tuple, ClickHouseType.Flatten):
+            if el.chtype == ClickHouseType.Tuple:
                 return (c_tuple_name( s.name, name ), f"{name}[ {f.max_len}UL ]")
             if el.variants:
                 return ("int", f"{name}[ {f.max_len}UL ]")
@@ -540,7 +551,7 @@ def generate_c_header(schemas: List[Schema]) -> str:
             elif f.chtype in (ClickHouseType.Bytes, ClickHouseType.String):
                 members.append(("uchar", f"{name}[ {f.max_len}UL ]", f.description))
                 members.append(("ulong", f"{name}_len", f"Length of {name} (<= {f.max_len})"))
-            elif f.chtype in (ClickHouseType.Tuple, ClickHouseType.Flatten):
+            elif f.chtype == ClickHouseType.Tuple:
                 members.append((c_tuple_name( s.name, name ), name, f.description))
             elif f.chtype == ClickHouseType.Array:
                 ectype, decl = array_elem_decl( name, f )
@@ -704,7 +715,7 @@ def encode_tuple( f: Field, field_id: int, acc: str, ind: str ) -> List[str]:
     """Emit a submessage encoding a Tuple value at field_id.  acc is the C
     accessor for the tuple struct (e.g. 'msg->x' or 'msg->arr[ k ]')."""
     out = [f"{ind}ok &= !!fd_pb_submsg_open( encoder, {field_id}U );"]
-    for j, (sn, sf) in enumerate(f.fields.items(), 1):
+    for j, (sn, sf) in zip(field_numbers(f.fields), f.fields.items()):
         if sf.deprecated: continue
         out += encode_scalar( sf, j, f"{acc}.{sn}", ind, omit_default=True )
     out += [f"{ind}ok &= !!fd_pb_submsg_close( encoder );"]
@@ -714,12 +725,12 @@ def encode_field( f: Field, field_id: int, name: str, acc: str, ind: str ) -> Li
     """Emit encode lines for one struct field of any supported type."""
     if f.chtype in (ClickHouseType.Bytes, ClickHouseType.String):
         return [f"{ind}if( {acc}_len ) ok &= !!fd_pb_push_bytes ( encoder, {field_id}U, {acc}, {acc}_len );"]
-    if f.chtype in (ClickHouseType.Tuple, ClickHouseType.Flatten):
+    if f.chtype == ClickHouseType.Tuple:
         return encode_tuple( f, field_id, acc, ind )
     if f.chtype == ClickHouseType.Array:
         el  = f.element
         out = [f"{ind}for( ulong k=0UL; k<{acc}_cnt; k++ ) {{"]
-        if el.chtype in (ClickHouseType.Tuple, ClickHouseType.Flatten):
+        if el.chtype == ClickHouseType.Tuple:
             out += encode_tuple( el, field_id, f"{acc}[ k ]", ind + "  " )
         else:
             # Scalar/enum/fixed-byte array element: always emit (do not omit
@@ -782,7 +793,7 @@ def generate_c_source(schemas: List[Schema]) -> str:
             for dn in dyn_names:
                 f  = s.fields[dn]
                 el = f.element
-                if el.chtype in (ClickHouseType.Tuple, ClickHouseType.Flatten):
+                if el.chtype == ClickHouseType.Tuple:
                     ct = c_tuple_name( s.name, dn ) + " const *"
                 elif el.variants:
                     ct = "int const *"
@@ -807,7 +818,7 @@ def generate_c_source(schemas: List[Schema]) -> str:
         # default).  Fixed-byte fields are always emitted (a 32-byte hash is
         # meaningful content, not the empty `bytes` default).  Dynamic arrays
         # are accessed via the packed-tail locals declared above.
-        for i, (name, f) in enumerate(s.fields.items(), 1):
+        for i, (name, f) in zip(field_numbers(s.fields), s.fields.items()):
             if f.deprecated: continue   # keeps its number, never encoded
             acc = name if f.dynamic else f"msg->{name}"
             lines += encode_field( f, i, name, acc, "  " )
@@ -888,7 +899,7 @@ def fill_field( f: Field, acc: str, ind: str ) -> List[str]:
     if f.chtype in (ClickHouseType.Bytes, ClickHouseType.String):
         return [f"{ind}fd_memset( {acc}, 0xFF, {f.max_len}UL );",
                 f"{ind}{acc}_len = {f.max_len}UL;"]
-    if f.chtype in (ClickHouseType.Tuple, ClickHouseType.Flatten):
+    if f.chtype == ClickHouseType.Tuple:
         out = []
         for sn, sf in live(f.fields).items():
             out += fill_scalar( sf, f"{acc}.{sn}", ind )
@@ -897,7 +908,7 @@ def fill_field( f: Field, acc: str, ind: str ) -> List[str]:
         el  = f.element
         out = [f"{ind}{acc}_cnt = {f.max_len}UL;",
                f"{ind}for( ulong k=0UL; k<{f.max_len}UL; k++ ) {{"]
-        if el.chtype in (ClickHouseType.Tuple, ClickHouseType.Flatten):
+        if el.chtype == ClickHouseType.Tuple:
             for sn, sf in live(el.fields).items():
                 out += fill_scalar( sf, f"{acc}[ k ].{sn}", ind + "  " )
         else:

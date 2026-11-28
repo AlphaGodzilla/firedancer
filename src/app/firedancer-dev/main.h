@@ -18,6 +18,7 @@ extern fd_topo_obj_callbacks_t fd_obj_cb_neigh4_hmap;
 extern fd_topo_obj_callbacks_t fd_obj_cb_keyswitch;
 extern fd_topo_obj_callbacks_t fd_obj_cb_node_info;
 extern fd_topo_obj_callbacks_t fd_obj_cb_wait_info;
+extern fd_topo_obj_callbacks_t fd_obj_cb_execrp_result;
 extern fd_topo_obj_callbacks_t fd_obj_cb_leader_txn_timing;
 extern fd_topo_obj_callbacks_t fd_obj_cb_tile;
 extern fd_topo_obj_callbacks_t fd_obj_cb_store;
@@ -44,6 +45,7 @@ fd_topo_obj_callbacks_t * CALLBACKS[] = {
   &fd_obj_cb_keyswitch,
   &fd_obj_cb_node_info,
   &fd_obj_cb_wait_info,
+  &fd_obj_cb_execrp_result,
   &fd_obj_cb_leader_txn_timing,
   &fd_obj_cb_tile,
   &fd_obj_cb_store,
@@ -66,9 +68,11 @@ extern configure_stage_t fd_cfg_stage_keys;
 
 configure_stage_t * STAGES[] = {
   &fd_cfg_stage_kill,
-  &fd_cfg_stage_uverbs,
+  &fd_cfg_stage_mlx5,
+  &fd_cfg_stage_iavf,
   &fd_cfg_stage_hugetlbfs,
   &fd_cfg_stage_sysctl,
+  &fd_cfg_stage_hyperthreads,
   &fd_cfg_stage_bonding,
   &fd_cfg_stage_ethtool_channels,
   &fd_cfg_stage_ethtool_offloads,
@@ -92,6 +96,7 @@ FD_STATIC_ASSERT( sizeof(STAGES)/sizeof(STAGES[0])<=CONFIGURE_STAGE_COUNT, stage
 extern fd_topo_run_tile_t fd_tile_net;
 extern fd_topo_run_tile_t fd_tile_netlnk;
 extern fd_topo_run_tile_t fd_tile_mlx5;
+extern fd_topo_run_tile_t fd_tile_iavf;
 extern fd_topo_run_tile_t fd_tile_sock;
 extern fd_topo_run_tile_t fd_tile_quic;
 extern fd_topo_run_tile_t fd_tile_verify;
@@ -99,7 +104,6 @@ extern fd_topo_run_tile_t fd_tile_dedup;
 extern fd_topo_run_tile_t fd_tile_resolv;
 extern fd_topo_run_tile_t fd_tile_pack;
 extern fd_topo_run_tile_t fd_tile_execle;
-extern fd_topo_run_tile_t fd_tile_poh;
 extern fd_topo_run_tile_t fd_tile_motor;
 extern fd_topo_run_tile_t fd_tile_shred;
 extern fd_topo_run_tile_t fd_tile_sign;
@@ -119,20 +123,17 @@ extern fd_topo_run_tile_t fd_tile_udpecho;
 extern fd_topo_run_tile_t fd_tile_genesi;
 extern fd_topo_run_tile_t fd_tile_ipecho;
 extern fd_topo_run_tile_t fd_tile_admin;
+extern fd_topo_run_tile_t fd_tile_failov;
 
 extern fd_topo_run_tile_t fd_tile_gossvf;
 extern fd_topo_run_tile_t fd_tile_gossip;
-extern fd_topo_run_tile_t fd_tile_repair;
 extern fd_topo_run_tile_t fd_tile_rotor;
 extern fd_topo_run_tile_t fd_tile_rserve;
 extern fd_topo_run_tile_t fd_tile_replay;
 extern fd_topo_run_tile_t fd_tile_execrp;
-extern fd_topo_run_tile_t fd_tile_txsend;
-extern fd_topo_run_tile_t fd_tile_tower;
 extern fd_topo_run_tile_t fd_tile_votor;
 extern fd_topo_run_tile_t fd_tile_accdb;
 extern fd_topo_run_tile_t fd_tile_backtest;
-extern fd_topo_run_tile_t fd_tile_forktest;
 extern fd_topo_run_tile_t fd_tile_solcap;
 
 extern fd_topo_run_tile_t fd_tile_snapct;
@@ -149,6 +150,7 @@ fd_topo_run_tile_t * TILES[] = {
   &fd_tile_net,
   &fd_tile_netlnk,
   &fd_tile_mlx5,
+  &fd_tile_iavf,
   &fd_tile_sock,
   &fd_tile_quic,
   &fd_tile_verify,
@@ -171,19 +173,14 @@ fd_topo_run_tile_t * TILES[] = {
   &fd_tile_bundle,
   &fd_tile_gossvf,
   &fd_tile_gossip,
-  &fd_tile_repair,
   &fd_tile_rotor,
   &fd_tile_rserve,
   &fd_tile_replay,
   &fd_tile_execrp,
-  &fd_tile_poh,
   &fd_tile_motor,
-  &fd_tile_txsend,
-  &fd_tile_tower,
   &fd_tile_votor,
   &fd_tile_accdb,
   &fd_tile_backtest,
-  &fd_tile_forktest,
   &fd_tile_bencho,
   &fd_tile_benchg,
   &fd_tile_benchs,
@@ -196,6 +193,7 @@ fd_topo_run_tile_t * TILES[] = {
   &fd_tile_genesi,
   &fd_tile_ipecho,
   &fd_tile_admin,
+  &fd_tile_failov,
   &fd_tile_solcap,
   &fd_tile_snapmk,
   &fd_tile_snapzp,
@@ -214,6 +212,7 @@ extern action_t fd_action_mem;
 extern action_t fd_action_netconf;
 extern action_t fd_action_set_identity;
 extern action_t fd_action_get_identity;
+extern action_t fd_action_failover;
 extern action_t fd_action_ps;
 extern action_t fd_action_version;
 extern action_t fd_action_bench;
@@ -233,19 +232,15 @@ extern action_t fd_action_wksp;
 extern action_t fd_action_gossip;
 extern action_t fd_action_backtest;
 extern action_t fd_action_snapshot_load;
-extern action_t fd_action_repair;
 extern action_t fd_action_rotor;
-extern action_t fd_action_reasm;
-extern action_t fd_action_tower;
 extern action_t fd_action_shred_version;
 extern action_t fd_action_ipecho_server;
-extern action_t fd_action_send_test;
 extern action_t fd_action_gossip_dump;
+extern action_t fd_action_force_mismatch;
 extern action_t fd_action_monitor_gossip;
 extern action_t fd_action_watch;
 extern action_t fd_action_add_authorized_voter;
 extern action_t fd_action_remove_all_authorized_voters;
-extern action_t fd_action_forktest;
 extern action_t fd_action_snapshot_create;
 extern action_t fd_action_wait;
 extern action_t fd_action_arb;
@@ -261,6 +256,7 @@ action_t * ACTIONS[] = {
   &fd_action_netconf,
   &fd_action_set_identity,
   &fd_action_get_identity,
+  &fd_action_failover,
   &fd_action_ps,
   &fd_action_help,
   &fd_action_metrics,
@@ -280,19 +276,15 @@ action_t * ACTIONS[] = {
   &fd_action_gossip,
   &fd_action_backtest,
   &fd_action_snapshot_load,
-  &fd_action_repair,
   &fd_action_rotor,
-  &fd_action_reasm,
-  &fd_action_tower,
   &fd_action_shred_version,
   &fd_action_ipecho_server,
-  &fd_action_send_test,
   &fd_action_gossip_dump,
+  &fd_action_force_mismatch,
   &fd_action_monitor_gossip,
   &fd_action_watch,
   &fd_action_add_authorized_voter,
   &fd_action_remove_all_authorized_voters,
-  &fd_action_forktest,
   &fd_action_snapshot_create,
   &fd_action_arb,
   &fd_action_wait,

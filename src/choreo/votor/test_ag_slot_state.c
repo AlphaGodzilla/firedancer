@@ -69,16 +69,16 @@ hash_stake_idx( ag_vote_stake_map_t const * map,
 static ulong
 hash_stake_insert( ag_vote_stake_map_t * map,
                    ag_vote_stake_ele_t * pool,
-                   ulong *               head,
+                   uint *                head,
                    ulong *               cnt,
                    ag_block_id_t         key ) {
   FD_TEST( ag_vote_stake_pool_free( pool ) );
   ulong id = ag_vote_stake_pool_idx_acquire( pool );
   ag_vote_stake_pool_ele( pool, id )->block_id = key;
   ag_vote_stake_pool_ele( pool, id )->stake    = 0UL;
-  ag_vote_stake_pool_ele( pool, id )->prev     = *cnt ? *head : ag_vote_stake_pool_idx_null( pool );
+  ag_vote_stake_pool_ele( pool, id )->prev     = (uint)( *cnt ? *head : ag_vote_stake_pool_idx_null( pool ) );
   ag_vote_stake_map_idx_insert( map, id, pool );
-  *head = id;
+  *head = (uint)id;
   (*cnt)++;
   return id;
 }
@@ -86,10 +86,10 @@ hash_stake_insert( ag_vote_stake_map_t * map,
 static void
 hash_stake_remove( ag_vote_stake_map_t * map,
                    ag_vote_stake_ele_t * pool,
-                   ulong *               head,
+                   uint *                head,
                    ulong *               cnt,
                    ulong                 id ) {
-  ulong * link = head;
+  uint *  link = head;
   ulong   j;
   for( j=0UL; j<*cnt; j++ ) {
     if( FD_UNLIKELY( *link==id ) ) break;
@@ -233,7 +233,7 @@ test_safe_to_notar( void ) {
   ag_slot_state_t * ss = make_state( slot, epoch_info );
   out_t t;
 
-  ag_slot_state_notify_parent_known( ss, hash );
+  ag_slot_state_notify_parent_known( ss, &g_states, hash, t.o.bad );
   ag_slot_state_notify_parent_certified( ss, &g_states, hash, t.o.bad );
 
   ag_vote_t notar_vote = ag_vote_construct_notar( sec_sign_fn, &g_sk[1], test_bls_public_key, slot, hash, 1UL, TEST_SHRED_VERSION );
@@ -660,7 +660,7 @@ test_safe_to_events_verify( void ) {
   FD_TEST( t.ok && t.o.safe_to_notar_cnt==0UL && t.o.safe_to_skip_cnt==1UL && ss->sent_safe_to_skip );
 
   ss = make_state( slot, epoch_info );
-  ag_slot_state_notify_parent_known( ss, hash );
+  ag_slot_state_notify_parent_known( ss, &g_states, hash, t.o.bad );
   ag_slot_state_notify_parent_certified( ss, &g_states, hash, t.o.bad );
   ag_vote_t own_skip = ag_vote_construct_skip( sec_sign_fn, &g_sk[0], test_bls_public_key, slot, 0UL, TEST_SHRED_VERSION );
   add_vote_helper( ss, &own_skip, epoch_info, &t ); FD_TEST( t.ok );
@@ -709,6 +709,42 @@ test_safe_to_skip_removes_forged_notar( void ) {
   ag_vote_t skip8 = ag_vote_construct_skip( sec_sign_fn, &g_sk[8], test_bls_public_key, slot, 8UL, TEST_SHRED_VERSION );
   add_vote_helper( ss, &skip8, epoch_info, &t );
   FD_TEST( t.ok && t.o.safe_to_notar_cnt==0UL && t.o.safe_to_skip_cnt==1UL && ss->sent_safe_to_skip && fd_bls_set_is_null( t.o.bad ) );
+  free( em );
+}
+
+/* Firedancer-only test.
+
+   Skip stake alone meeting the threshold is enough for SafeToSkip, so
+   the notar hashes, one verify each, are left unverified. */
+
+static void
+test_safe_to_skip_verifies_skip_first( void ) {
+  ulong n = 11UL;
+  generate_validators( n );
+  void * em; ag_epoch_info_t * epoch_info = make_epoch( n, &em );
+  ulong slot = 5UL;
+  out_t t;
+
+  ag_slot_state_t * ss = make_state( slot, epoch_info );
+  for( ulong rank=4UL; rank<9UL; rank++ ) {
+    ag_vote_t skip = ag_vote_construct_skip( sec_sign_fn, &g_sk[ rank ], test_bls_public_key, slot, (ushort)rank, TEST_SHRED_VERSION );
+    add_vote_helper( ss, &skip, epoch_info, &t );
+    FD_TEST( t.ok && t.o.safe_to_skip_cnt==0UL );
+  }
+  ag_block_hash_t x[ 3 ];
+  for( ulong rank=1UL; rank<4UL; rank++ ) {
+    random_hash( x[ rank-1UL ] );
+    ag_vote_t forged = ag_vote_construct_notar( sec_sign_fn, &g_sk[ rank+7UL ], test_bls_public_key, slot, x[ rank-1UL ], (ushort)rank, TEST_SHRED_VERSION );
+    add_vote_helper( ss, &forged, epoch_info, &t );
+    FD_TEST( t.ok && t.o.safe_to_skip_cnt==0UL );
+  }
+  ulong verify_cnt = g_states.bls_verify_cnt;
+  ag_block_hash_t y; random_hash( y );
+  ag_vote_t own_notar = ag_vote_construct_notar( sec_sign_fn, &g_sk[0], test_bls_public_key, slot, y, 0UL, TEST_SHRED_VERSION );
+  add_vote_helper( ss, &own_notar, epoch_info, &t );
+  FD_TEST( t.ok && t.o.safe_to_skip_cnt==1UL && ss->sent_safe_to_skip && fd_bls_set_is_null( t.o.bad ) );
+  FD_TEST( g_states.bls_verify_cnt==verify_cnt+1UL );
+  for( ulong i=0UL; i<3UL; i++ ) FD_TEST( notar_hash_stake_query( ss, x[i] )==1UL );
   free( em );
 }
 
@@ -966,6 +1002,62 @@ test_count_notar_fallback_creates_cert_at_quorum( void ) {
   free( em );
 }
 
+/* Firedancer-only test.
+
+   The reference also makes a notar-fallback cert when notar votes
+   alone reach quorum.  Agave does not, a notar or fast-final cert
+   already certifies the block as notar-fallback or stronger
+   (Definition 13), so the pool makes one only when notar votes alone
+   fall short. */
+
+static void
+test_notar_cert_implies_notar_fallback( void ) {
+  ulong n = 5UL;
+  generate_validators( n );
+  void * em; ag_epoch_info_t * epoch_info = make_epoch( n, &em );
+  ulong slot = 1UL;
+  ag_block_hash_t hash; random_hash( hash );
+  ag_slot_state_t * ss = make_state( slot, epoch_info );
+  out_t t;
+
+  for( ulong i=0UL; i<2UL; i++ ) {
+    ag_vote_t nv = ag_vote_construct_notar( sec_sign_fn, &g_sk[i], test_bls_public_key, slot, hash, (ushort)i, TEST_SHRED_VERSION );
+    add_vote_helper( ss, &nv, epoch_info, &t );
+    FD_TEST( t.ok && t.o.certs_cnt==0UL );
+  }
+  ag_vote_t nv2 = ag_vote_construct_notar( sec_sign_fn, &g_sk[2], test_bls_public_key, slot, hash, 2UL, TEST_SHRED_VERSION );
+  add_vote_helper( ss, &nv2, epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==1UL && t.o.certs[0].kind==AG_CERT_KIND_NOTAR );
+  ag_slot_state_add_cert( ss, &t.o.certs[0] );
+
+  ag_vote_t nf3 = ag_vote_construct_notar_fallback( sec_sign_fn, &g_sk[3], test_bls_public_key, slot, hash, 3UL, TEST_SHRED_VERSION );
+  add_vote_helper( ss, &nf3, epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==0UL );
+
+  ag_vote_t nv4 = ag_vote_construct_notar( sec_sign_fn, &g_sk[4], test_bls_public_key, slot, hash, 4UL, TEST_SHRED_VERSION );
+  add_vote_helper( ss, &nv4, epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==1UL && t.o.certs[0].kind==AG_CERT_KIND_FAST_FINAL );
+  FD_TEST( !ag_slot_state_is_notar_fallback( ss, hash ) && ag_slot_state_is_notar_fallback_or_stronger( ss, hash ) );
+
+  ag_slot_state_null( ss, &g_states );
+  ss->slot = slot;
+  ag_vote_t nf0 = ag_vote_construct_notar_fallback( sec_sign_fn, &g_sk[0], test_bls_public_key, slot, hash, 0UL, TEST_SHRED_VERSION );
+  add_vote_helper( ss, &nf0, epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==0UL );
+  ag_vote_t nv1 = ag_vote_construct_notar( sec_sign_fn, &g_sk[1], test_bls_public_key, slot, hash, 1UL, TEST_SHRED_VERSION );
+  add_vote_helper( ss, &nv1, epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==0UL );
+  add_vote_helper( ss, &nv2, epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==1UL && t.o.certs[0].kind==AG_CERT_KIND_NOTAR_FALLBACK && t.o.certs[0].notar_fallback.stake==3UL );
+  FD_TEST( ag_cert_verify( &t.o.certs[0], epoch_info )==AG_CERT_VERIFY_SUCCESS );
+
+  ag_vote_t nv3 = ag_vote_construct_notar( sec_sign_fn, &g_sk[3], test_bls_public_key, slot, hash, 3UL, TEST_SHRED_VERSION );
+  add_vote_helper( ss, &nv3, epoch_info, &t );
+  FD_TEST( t.ok && t.o.certs_cnt==1UL && t.o.certs[0].kind==AG_CERT_KIND_NOTAR );
+
+  free( em );
+}
+
 /* src/consensus/pool/slot_state.rs::skip_skip_fallback_conflict */
 
 static void
@@ -1189,7 +1281,7 @@ collide_key( fd_rng_t *                  rng,
 static void
 hash_stake_step( ag_vote_stake_map_t * map,
                  ag_vote_stake_ele_t * pool,
-                 ulong *               head,
+                 uint *                head,
                  ulong *               cnt,
                  ulong                 pool_max,
                  ag_block_id_t *       key,
@@ -1308,10 +1400,12 @@ main( int     argc,
   test_null_ignores_stale_sigs();
   test_count_finalize_creates_cert_at_quorum();
   test_count_notar_fallback_creates_cert_at_quorum();
+  test_notar_cert_implies_notar_fallback();
   test_poisoned_notar_aggregate();
   test_identity_partition();
   test_safe_to_events_verify();
   test_safe_to_skip_removes_forged_notar();
+  test_safe_to_skip_verifies_skip_first();
   test_map_capacity();
   test_safe_to_skip_removes_chain_mate();
   test_safe_to_skip_removes_head_middle_tail();

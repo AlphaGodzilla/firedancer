@@ -41,9 +41,9 @@
 #define FD_EVENT_CLIENT_HEARTBEAT_NANOS (15L*(long)1e9)
 #define FD_EVENT_CLIENT_RESPONSE_TIMEOUT_NANOS (60L*(long)1e9)
 
-#define FD_EVENT_CLIENT_TX_RATE_BPS (4L*1000L*1000L)
 #define FD_EVENT_CLIENT_TX_BURST (256L<<10)
 #define FD_EVENT_CLIENT_CREDIT_STALL_NANOS (20L*(long)1e9)
+#define FD_EVENT_CLIENT_TX_DRAIN_MAX (1024UL)
 
 /* The edge proxy fails a request after 100 MB of body.  Rotate to a new
    StreamEvents request on the same connection before that.  The server
@@ -102,9 +102,11 @@ struct fd_event_client {
 
   long  tx_tokens;
   long  tx_tokens_ns;
+  long  tx_byte_rate;
   long  stall_since;
   ulong stall_rem;
   ulong stall_events_sent;
+  ulong stall_acked_id;
 
   int auth_send_pending;
 
@@ -239,7 +241,8 @@ fd_event_client_new( void *                     shmem,
                      ulong                      machine_id,
                      ulong                      buf_max,
                      int                        use_tls,
-                     fd_x509_ca_store_t const * ca_store ) {
+                     fd_x509_ca_store_t const * ca_store,
+                     ulong                      tx_rate_mbps ) {
   if( FD_UNLIKELY( !shmem ) ) {
     FD_LOG_WARNING(( "NULL shmem" ));
     return NULL;
@@ -318,6 +321,7 @@ fd_event_client_new( void *                     shmem,
   client->now                  = 0L;
   client->last_stream_send_ns  = 0L;
   client->last_response_ns     = 0L;
+  client->tx_byte_rate         = (long)( ( tx_rate_mbps ? tx_rate_mbps : FD_EVENT_CLIENT_TX_RATE_MBPS_DEFAULT )*125000UL );
   client->tx_tokens            = FD_EVENT_CLIENT_TX_BURST;
   client->tx_tokens_ns         = 0L;
   client->stall_since          = 0L;
@@ -335,6 +339,7 @@ fd_event_client_new( void *                     shmem,
 
   fd_grpc_client_set_version( client->grpc_client, client->client_version, strlen( client->client_version ) );
   fd_grpc_client_set_authority( client->grpc_client, client->server_fqdn, client->server_fqdn_len, client->server_tcp_port );
+  fd_grpc_client_set_https( client->grpc_client, client->use_tls );
 
   return (void *)client;
 }
@@ -756,6 +761,7 @@ fd_event_client_handle_stream_events_resp( fd_event_client_t * client,
 
   client->metrics.events_acked++;
   client->last_response_ns = client->now;
+  if( FD_UNLIKELY( client->now-client->connected.connected_timestamp>=10L*(long)1e9 ) ) client->consecutive_failure_count = 0UL; /* responding and stayed up */
   if( FD_UNLIKELY( nonce_ack==ULONG_MAX ) ) return;
 
   /* Acks are cumulative over the circq, so the new stream's acks would
@@ -879,11 +885,13 @@ fd_event_client_grpc_ping_ack( void * app_ctx ) {
 static long
 pace_refill( fd_event_client_t * client,
              long                now ) {
-  long ns_per_byte = (long)1e9/FD_EVENT_CLIENT_TX_RATE_BPS;
-  long dt          = fd_long_max( now-client->tx_tokens_ns, 0L );
-  long grant       = fd_long_min( dt/ns_per_byte, FD_EVENT_CLIENT_TX_BURST-client->tx_tokens );
+  ulong   rate  = (ulong)client->tx_byte_rate;
+  long    dt    = fd_long_max( now-client->tx_tokens_ns, 0L );
+  uint128 avail = (uint128)(ulong)dt*rate/1000000000UL;
+  ulong   room  = (ulong)( FD_EVENT_CLIENT_TX_BURST-client->tx_tokens );
+  long    grant = (long)( avail<room ? (ulong)avail : room );
   client->tx_tokens   += grant;
-  client->tx_tokens_ns = client->tx_tokens==FD_EVENT_CLIENT_TX_BURST ? now : client->tx_tokens_ns+grant*ns_per_byte;
+  client->tx_tokens_ns = client->tx_tokens==FD_EVENT_CLIENT_TX_BURST ? now : client->tx_tokens_ns+(long)( ( (uint128)(ulong)grant*1000000000UL+rate-1UL )/rate );
   return client->tx_tokens;
 }
 
@@ -1073,15 +1081,13 @@ fd_event_client_next_deadline( fd_event_client_t const * client,
   long deadline = fd_grpc_client_next_deadline( client->grpc_client );
   if( FD_UNLIKELY( client->state==FD_EVENT_CLIENT_STATE_AUTHENTICATING ) ) deadline = fd_long_min( deadline, client->auth_deadline );
   if( FD_UNLIKELY( client->auth_send_pending && !fd_grpc_client_request_is_blocked( client->grpc_client ) ) ) deadline = now;
-  if( FD_UNLIKELY( client->state==FD_EVENT_CLIENT_STATE_CONNECTED && client->consecutive_failure_count ) ) {
-    deadline = fd_long_min( deadline, client->connected.connected_timestamp+10L*(long)1e9 );
-  }
   if( FD_LIKELY( client->state==FD_EVENT_CLIENT_STATE_CONNECTED && client->event_stream ) ) {
-    deadline = fd_long_min( deadline, fd_long_min( client->last_response_ns   +FD_EVENT_CLIENT_RESPONSE_TIMEOUT_NANOS,
-                                                   client->last_stream_send_ns+FD_EVENT_CLIENT_HEARTBEAT_NANOS ) );
-    if( FD_UNLIKELY( client->tx_tokens<=0L && fd_circq_unsent_cnt( client->circq ) ) ) {
-      deadline = fd_long_min( deadline, client->tx_tokens_ns + (1L-client->tx_tokens)*(long)1e9/FD_EVENT_CLIENT_TX_RATE_BPS );
+    long send_deadline = client->last_stream_send_ns+FD_EVENT_CLIENT_HEARTBEAT_NANOS;
+    if( FD_UNLIKELY( client->tx_tokens<=0L && fd_circq_unsent_cnt( client->circq ) ) ) { /* paced: no heartbeat until tokens return */
+      ulong rate = (ulong)client->tx_byte_rate;
+      send_deadline = client->tx_tokens_ns + (long)( ( (uint128)(ulong)(1L-client->tx_tokens)*1000000000UL+rate-1UL )/rate );
     }
+    deadline = fd_long_min( deadline, fd_long_min( client->last_response_ns+FD_EVENT_CLIENT_RESPONSE_TIMEOUT_NANOS, send_deadline ) );
     if( FD_UNLIKELY( client->stall_since ) ) deadline = fd_long_min( deadline, client->stall_since+FD_EVENT_CLIENT_CREDIT_STALL_NANOS );
     if( FD_UNLIKELY( client->zbatch_cnt ) ) deadline = fd_long_min( deadline, client->zbatch_ns+FD_EVENT_CLIENT_ZSTD_FLUSH_NANOS );
   }
@@ -1096,10 +1102,13 @@ credit_stall_check( fd_event_client_t * client,
     client->stall_since = 0L;
     return 0;
   }
-  if( !client->stall_since || rem!=client->stall_rem || client->metrics.events_sent!=client->stall_events_sent ) {
+
+  if( !client->stall_since || rem!=client->stall_rem || client->metrics.events_sent!=client->stall_events_sent ||
+      client->metrics.last_acked_id!=client->stall_acked_id ) {
     client->stall_since       = now;
     client->stall_rem         = rem;
     client->stall_events_sent = client->metrics.events_sent;
+    client->stall_acked_id    = client->metrics.last_acked_id;
     return 0;
   }
   if( FD_LIKELY( now-client->stall_since<=FD_EVENT_CLIENT_CREDIT_STALL_NANOS ) ) return 0;
@@ -1157,10 +1166,22 @@ poll1( fd_event_client_t * client,
       disconnect( client, now, DISCONNECT_REASON_TIMEOUT, 0, 1 );
       return;
     }
-    if( FD_UNLIKELY( client->consecutive_failure_count && (now-client->connected.connected_timestamp>10L*(long)1e9 ) ) ) client->consecutive_failure_count = 0UL;
     if( FD_UNLIKELY( credit_stall_check( client, now ) ) ) return;
     tx( client, now, charge_busy );
   }
+}
+
+static int
+tx_flush( fd_event_client_t * client,
+          long                now ) {
+  if( FD_LIKELY( client->state==FD_EVENT_CLIENT_STATE_DISCONNECTED || !fd_grpc_client_tx_pending( client->grpc_client ) ) ) return 0;
+  int flush_err = client->use_tls ? fd_grpc_client_tls_flush     ( client->grpc_client, client->sockfd )
+                                  : fd_grpc_client_tx_flush_socket( client->grpc_client, client->sockfd );
+  if( FD_UNLIKELY( -1==flush_err ) ) {
+    disconnect( client, now, DISCONNECT_REASON_TRANSPORT_FAILED, errno, 1 );
+    return -1;
+  }
+  return 0;
 }
 
 void
@@ -1170,17 +1191,21 @@ fd_event_client_poll( fd_event_client_t * client,
   client->now = now;
   poll1( client, now, charge_busy );
 
-  /* poll1 flushes before tx() enqueues: flush once more so bytes queued
-     this poll go out now instead of arming EPOLLOUT on a writable
-     socket (a spurious waker roundtrip per message). */
-  if( FD_UNLIKELY( client->state!=FD_EVENT_CLIENT_STATE_DISCONNECTED && fd_grpc_client_tx_pending( client->grpc_client ) ) ) {
-    int flush_err = client->use_tls ? fd_grpc_client_tls_flush     ( client->grpc_client, client->sockfd )
-                                    : fd_grpc_client_tx_flush_socket( client->grpc_client, client->sockfd );
-    if( FD_UNLIKELY( -1==flush_err ) ) {
-      disconnect( client, now, DISCONNECT_REASON_TRANSPORT_FAILED, errno, 1 );
-      return;
+  for( ulong i=0UL; i<FD_EVENT_CLIENT_TX_DRAIN_MAX; i++ ) {
+    if( FD_UNLIKELY( client->state!=FD_EVENT_CLIENT_STATE_CONNECTED ) ) break;
+    if( FD_UNLIKELY( fd_grpc_client_stream_send_is_blocked( client->grpc_client ) ) ) {
+      if( FD_UNLIKELY( tx_flush( client, now ) ) ) return;
+      if( FD_UNLIKELY( fd_grpc_client_stream_send_is_blocked( client->grpc_client ) ) ) break;
     }
+    if( FD_LIKELY( !fd_circq_unsent_cnt( client->circq ) ) ) break;
+    if( FD_UNLIKELY( client->tx_tokens<=0L ) ) break;
+    int progress = 0;
+    tx( client, now, &progress );
+    if( FD_UNLIKELY( !progress ) ) break;
+    *charge_busy = 1;
   }
+
+  if( FD_UNLIKELY( tx_flush( client, now ) ) ) return;
 
   /* Arm EPOLLOUT only on write demand: unsent HTTP/2 bytes, or a TLS
      handshake blocked on write (which is also what an in-progress

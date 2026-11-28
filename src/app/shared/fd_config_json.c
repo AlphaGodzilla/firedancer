@@ -12,7 +12,7 @@
    or knowingly skipped) before the constant is bumped.  String keys of
    the user's own file are separately forced through the classification
    lists below. */
-FD_STATIC_ASSERT( sizeof(fd_config_t)==26563824UL, update_fd_config_to_json_for_the_layout_change );
+FD_STATIC_ASSERT( sizeof(fd_config_t)==24464608UL, update_fd_config_to_json_for_the_layout_change );
 
 #define REDACTED "[redacted]"
 
@@ -115,6 +115,10 @@ static char const * const jw_redacted_keys[] = {
   "paths.genesis",
   "paths.accounts",
   "paths.stake_delegations",
+  "paths.epoch_credits",
+  "paths.cost_tracker",
+  "paths.vote_stakes",
+  "paths.txncache",
   "paths.shredb",
   "paths.guidb",
   "paths.vote_history",
@@ -123,6 +127,7 @@ static char const * const jw_redacted_keys[] = {
   "snapshots.sources.servers",
   "snapshots.server.http_listen_address",
   "hugetlbfs.mount_path",
+  "failover.listen_address",
   "net.bind_address",
   "tiles.quic.ssl_key_log_file",
   "tiles.bundle.url",
@@ -138,11 +143,6 @@ static char const * const jw_redacted_keys[] = {
   "capture.dump_proto_dir",
   "capture.dump_syscall_name_filter",
   "capture.solcap_capture",
-  /* legacy aliases accepted by the extractor but not in default.toml */
-  "consensus.identity_path",
-  "consensus.vote_account_path",
-  "ledger.path",
-  "scratch_directory",
 };
 
 static char const * const jw_reported_keys[] = {
@@ -183,7 +183,6 @@ static char const * const jw_reported_keys[] = {
   "development.udpecho.affinity",
   "development.ledger_input.format",
   "development.backtest.affinity",
-  "development.forktest.affinity",
   "capture.dump_instr_program_id_filter",
 };
 
@@ -299,7 +298,6 @@ ulong
 fd_config_to_json( fd_config_t const * config,
                    char *              buf,
                    ulong               buf_sz ) {
-  FD_TEST( config->is_firedancer );
   fd_configf_t const * f = &config->firedancer;
 
   jw_t w = { .buf = buf, .cur = buf, .rem = buf_sz, .fail = !buf_sz, .first = 1 };
@@ -316,7 +314,6 @@ fd_config_to_json( fd_config_t const * config,
   jw_bool ( &w, "is_live_cluster",   config->is_live_cluster );
   jw_ulong( &w, "uid",               config->uid );
   jw_ulong( &w, "gid",               config->gid );
-  jw_bool ( &w, "is_firedancer",     config->is_firedancer );
   jw_bool ( &w, "is_dev",            config->is_dev );
   jw_bool ( &w, "has_user_config",   config->has_user_config );
   jw_str  ( &w, "action",            config->action );
@@ -329,6 +326,10 @@ fd_config_to_json( fd_config_t const * config,
     jw_path( &w, "genesis",                 config->paths.genesis );
     jw_path( &w, "accounts",                config->paths.accounts );
     jw_path( &w, "stake_delegations",       config->paths.stake_delegations );
+    jw_path( &w, "epoch_credits",           config->paths.epoch_credits );
+    jw_path( &w, "cost_tracker",            config->paths.cost_tracker );
+    jw_path( &w, "vote_stakes",             config->paths.vote_stakes );
+    jw_path( &w, "txncache",                config->paths.txncache );
     jw_path( &w, "shredb",                  config->paths.shredb );
     jw_path( &w, "guidb",                   config->paths.guidb );
     jw_path( &w, "vote_history",            config->paths.vote_history );
@@ -349,7 +350,6 @@ fd_config_to_json( fd_config_t const * config,
     jw_boolau( &w, "wait_for_vote_to_start_leader",         config->consensus.wait_for_vote_to_start_leader );
     jw_ulong ( &w, "wait_for_supermajority_at_slot",        f->consensus.wait_for_supermajority_at_slot );
     jw_str   ( &w, "wait_for_supermajority_with_bank_hash", f->consensus.wait_for_supermajority_with_bank_hash );
-    jw_bool  ( &w, "alpenglow",                             f->consensus.alpenglow );
   jw_obj_close( &w );
 
   jw_obj_open( &w, "gossip" );
@@ -385,8 +385,10 @@ fd_config_to_json( fd_config_t const * config,
 
   jw_obj_open( &w, "runtime" );
     jw_ulong( &w, "max_live_slots", f->runtime.max_live_slots );
-    jw_ulong( &w, "max_fork_width", f->runtime.max_fork_width );
+    jw_ulong( &w, "stake_delegation_cache_cnt", f->runtime.stake_delegation_cache_cnt );
     jw_ulong( &w, "program_cache_size_mib", f->runtime.program_cache_size_mib );
+    jw_ulong( &w, "bank_cache_cnt", f->runtime.bank_cache_cnt );
+    jw_ulong( &w, "transaction_cache_size_mib", f->runtime.transaction_cache_size_mib );
   jw_obj_close( &w );
 
   jw_obj_open( &w, "snapshots" );
@@ -419,6 +421,13 @@ fd_config_to_json( fd_config_t const * config,
       jw_ulong( &w, "send_timeout_millis",  f->snapshots.server.send_timeout_millis );
       jw_ulong( &w, "send_buffer_size_kib", f->snapshots.server.send_buffer_size_kib );
     jw_obj_close( &w );
+  jw_obj_close( &w );
+
+  jw_obj_open( &w, "failover" );
+    jw_bool ( &w, "enabled",         f->failover.enabled );
+    jw_bool ( &w, "boot_to_standby", f->failover.boot_to_standby );
+    jw_path ( &w, "listen_address",  f->failover.listen_address );
+    jw_ulong( &w, "listen_port",     f->failover.listen_port );
   jw_obj_close( &w );
 
   jw_obj_open( &w, "hugetlbfs" );
@@ -454,12 +463,16 @@ fd_config_to_json( fd_config_t const * config,
       jw_ulong( &w, "rx_queue_size", config->net.mlx5.rx_queue_size );
       jw_ulong( &w, "tx_queue_size", config->net.mlx5.tx_queue_size );
     jw_obj_close( &w );
+
+    jw_obj_open( &w, "iavf" );
+      jw_ulong( &w, "rx_queue_size", config->net.iavf.rx_queue_size );
+      jw_ulong( &w, "tx_queue_size", config->net.iavf.tx_queue_size );
+    jw_obj_close( &w );
   jw_obj_close( &w );
 
   jw_obj_open( &w, "development" );
     jw_bool( &w, "sandbox",   config->development.sandbox );
     jw_bool( &w, "no_clone",  config->development.no_clone );
-    jw_bool( &w, "no_agave",  config->development.no_agave );
     jw_bool( &w, "bootstrap", config->development.bootstrap );
     jw_str ( &w, "core_dump", config->development.core_dump );
     jw_bool( &w, "hard_fork_fatal", f->development.hard_fork_fatal );
@@ -491,9 +504,6 @@ fd_config_to_json( fd_config_t const * config,
       jw_str  ( &w, "affinity",      f->development.backtest.affinity );
       jw_ulong( &w, "root_distance", f->development.backtest.root_distance );
     jw_obj_close( &w );
-    jw_obj_open( &w, "forktest" );
-      jw_str( &w, "affinity", f->development.forktest.affinity );
-    jw_obj_close( &w );
     jw_obj_open( &w, "bench" );
       jw_ulong( &w, "benchg_tile_count",            config->development.bench.benchg_tile_count );
       jw_ulong( &w, "benchs_tile_count",            config->development.bench.benchs_tile_count );
@@ -511,7 +521,9 @@ fd_config_to_json( fd_config_t const * config,
     jw_obj_open( &w, "event" );
       jw_bool( &w, "report_shreds",            config->development.event.report_shreds );
       jw_bool( &w, "report_transactions",      config->development.event.report_transactions );
-      jw_bool( &w, "report_runtime_diffs",      config->development.event.report_runtime_diffs );
+      jw_bool ( &w, "report_runtime_diffs",      config->development.event.report_runtime_diffs );
+      jw_bool ( &w, "report_repair_requests",    config->development.event.report_repair_requests );
+      jw_ulong( &w, "max_upload_rate_mbps",      config->development.event.max_upload_rate_mbps );
     jw_obj_close( &w );
     jw_obj_open( &w, "pktgen" );
       jw_str( &w, "affinity",    config->development.pktgen.affinity );
@@ -554,9 +566,6 @@ fd_config_to_json( fd_config_t const * config,
       jw_bool ( &w, "retry",                           config->tiles.quic.retry );
       jw_path ( &w, "ssl_key_log_file",                config->tiles.quic.ssl_key_log_file );
     jw_obj_close( &w );
-    jw_obj_open( &w, "txsend" );
-      jw_ulong( &w, "txsend_src_port", config->tiles.txsend.txsend_src_port );
-    jw_obj_close( &w );
     jw_obj_open( &w, "verify" );
       jw_ulong( &w, "signature_cache_size", config->tiles.verify.signature_cache_size );
       jw_ulong( &w, "receive_buffer_size",  config->tiles.verify.receive_buffer_size );
@@ -581,9 +590,6 @@ fd_config_to_json( fd_config_t const * config,
       jw_bool ( &w, "use_consumed_cus",         config->tiles.pack.use_consumed_cus );
       jw_str  ( &w, "schedule_strategy",        config->tiles.pack.schedule_strategy );
       jw_str_arr( &w, "account_blocklist", config->tiles.pack.account_blocklist[ 0 ], sizeof(config->tiles.pack.account_blocklist[ 0 ]), config->tiles.pack.account_blocklist_cnt );
-    jw_obj_close( &w );
-    jw_obj_open( &w, "poh" );
-      jw_bool( &w, "lagged_consecutive_leader_start", config->tiles.pohh.lagged_consecutive_leader_start );
     jw_obj_close( &w );
     jw_obj_open( &w, "shred" );
       jw_ulong( &w, "max_pending_shred_sets", config->tiles.shred.max_pending_shred_sets );
@@ -625,9 +631,6 @@ fd_config_to_json( fd_config_t const * config,
       jw_bool ( &w, "enabled",                   config->tiles.rserve.enabled );
       jw_ulong( &w, "repair_serve_listen_port",  config->tiles.rserve.repair_serve_listen_port );
       jw_ulong( &w, "shred_storage_limit_gib",   config->tiles.rserve.shred_storage_limit_gib );
-    jw_obj_close( &w );
-    jw_obj_open( &w, "tower" );
-      jw_bool ( &w, "write_vote_history_file",   config->tiles.tower.write_vote_history_file );
     jw_obj_close( &w );
     jw_obj_open( &w, "replay" );
       jw_ulong( &w, "max_transaction_lookahead_buffer_size", config->tiles.replay.max_transaction_lookahead_buffer_size );

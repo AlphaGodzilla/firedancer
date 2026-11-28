@@ -47,20 +47,16 @@ class Tile(Enum):
     MLX5 = 41
     WAKER = 42
     MWAITX = 43
+    IAVF = 44
+    FAILOV = 45
 
     SNAPMK = 50
     SNAPZP = 51
     SNAPRD = 52
     SNAPSV = 53
 
-    RESOLH = 100
-    BANK = 101
-    POHH = 102
-    STORE = 103
-    PLUGIN = 104
     BACKT = 105
     BENCHS = 106
-    GUIH = 107
 
     ROTOR = 108
     VOTOR = 109

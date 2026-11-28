@@ -47,6 +47,7 @@
 #define IN_KIND_NET    (3)
 #define IN_KIND_REPLAY (4)
 #define IN_KIND_SIGN   (5)
+#define IN_KIND_FAILOV (6)
 
 #define OUT_IDX_VOTOR (0UL)
 #define OUT_IDX_NET   (1UL)
@@ -256,10 +257,10 @@ struct fd_votor_tile {
   /* Signing */
 
   fd_pubkey_t          id_key;
-  fd_pubkey_t          id_key_bak;    /* the identity whose .bak is the vote history spare */
+  fd_pubkey_t          id_key_bak;      /* the identity whose .bak is the vote history spare */
   fd_keyswitch_t *     id_keyswitch;
-  int                  halt_signing;  /* switching identity, see during_housekeeping */
-  ulong                replay_in_seq; /* seq after the last replay_slot frag consumed */
+  ulong                keyswitch_state; /* FD_KEYSWITCH_STATE_{...} */
+  ulong                replay_in_seq;   /* seq after the last replay_slot frag consumed */
   auth_vtr_t *         auth_vtr;
   ulong                auth_vtr_path_cnt;
   fd_keyswitch_t *     auth_vtr_keyswitch;
@@ -269,7 +270,6 @@ struct fd_votor_tile {
 
   ulong       vote_history_slot;     /* first slot votor may vote in, from the vote history file, 0 if none */
   int         vote_history_bak_full; /* the spare holds id_key_bak's vote history */
-  int         vote_history_pending;  /* the next write names the new identity's file, which a switch leaves unnamed */
   int         vote_history_fd;
   int         vote_history_fd_swp;   /* swap file, atomic rename */
   int         vote_history_fd_bak;   /* spare, the new identity's at a switch */
@@ -391,6 +391,42 @@ struct fd_votor_tile {
     ulong leader_window_superseded;
     ulong cert_tx_unstaked;
   } metrics;
+
+  /* Failover */
+
+  int         failover_enabled;         /* the topology has the failover links */
+  int         installed_by_failover;    /* the identity we run came from a failover switch, not boot or set-identity */
+  ulong       highest_unsent_slot;      /* highest vote the tile built but did not send, ULONG_MAX none */
+  int         failover_hist_adopted;    /* a history, possibly empty, was adopted since the last switch */
+  ulong       adopted_tip;              /* tip of the adopted history, ULONG_MAX for an empty one or none */
+  int         vote_authority;           /* our rank may be installed, 0 keeps us unranked */
+  int         hist_was_truncated;       /* the last export dropped windows, warned once */
+  ulong       last_leader_slot;         /* slot of the last LEADER we published, ULONG_MAX before any */
+  ulong       adopted_last_leader_slot; /* window of the adopted last LEADER or vote bound, ULONG_MAX when none */
+  ulong       last_vote_slot;           /* highest slot we broadcast a vote for, ULONG_MAX before any */
+  fd_pubkey_t last_vote_key;            /* the identity that vote went out as */
+  ulong       root_slot;                /* replay's root at the last completed slot, ULONG_MAX before any */
+  ulong       highest_completed_slot;   /* highest slot replay completed, 0 before any */
+
+  /* Publish a vote history snapshot (votor_hist) that the failover tile forwards to the peer */
+
+  ulong  hist_out_idx; /* votor_hist, ULONG_MAX without failover */
+  void * hist_out_mem;
+  ulong  hist_out_chunk0;
+  ulong  hist_out_wmark;
+  ulong  hist_out_chunk;
+  ulong  hist_seq;     /* votor_hist sequence after our last frame */
+
+  /* Receive and respond to an adoption request (failov_votor) */
+
+  ulong  failov_out_idx; /* votor_failov (our adoption response) */
+  void * failov_out_mem;
+  ulong  failov_out_chunk0;
+  ulong  failov_out_wmark;
+  ulong  failov_out_chunk;
+
+  uchar  adopt_req[ FD_VOTOR_ADOPT_REQ_HDR_SZ+AG_HIST_SER_MAX ];
+  ulong  adopt_req_sz;
 };
 typedef struct fd_votor_tile fd_votor_tile_t;
 
@@ -410,14 +446,11 @@ report_alpenglow_vote( fd_votor_tile_t * ctx,
   ev.kind       = FD_EVENT_ALPENGLOW_VOTE_KIND_NOTAR+tag-AG_VOTE_SERDE_TAG_NOTAR;
   ev.voter_rank = USHORT_MAX;
 
-  ag_epoch_info_t const * epoch_info = NULL;
   if( FD_LIKELY( vote ) ) {
     ev.slot       = ag_vote_slot( vote );
     ev.voter_rank = ag_vote_rank( vote );
-    epoch_info    = fd_ptr_if( ev.slot>=ctx->next_epoch_slot, ctx->next_epoch_info, fd_ptr_if( ev.slot>=ctx->curr_epoch_slot, ctx->curr_epoch_info, ctx->prev_epoch_info ) );
     uchar const * block_hash = ag_vote_block_hash( vote );
-    if( FD_LIKELY( block_hash                                            ) ) memcpy( ev.block_id,       block_hash,                                  sizeof(ag_block_hash_t) );
-    if( FD_LIKELY( epoch_info && ev.voter_rank<epoch_info->validator_cnt ) ) memcpy( ev.voter_identity, epoch_info->validators[ ev.voter_rank ].id_key, sizeof(ag_id_key_t)     );
+    if( FD_LIKELY( block_hash ) ) memcpy( ev.block_id, block_hash, sizeof(ag_block_hash_t) );
   }
 
   fd_pubkey_t const * id_key = conn ? fd_quic_conn_get_context( conn ) : &ctx->id_key;
@@ -437,7 +470,6 @@ report_alpenglow_vote( fd_votor_tile_t * ctx,
   ev.quorum_reached_skip_cert           = fd_uchar_extract_bit( quorum_reached, AG_POOL_QUORUM_REACHED_SKIP           );
   ev.aggregation_start_time             = (ulong)fd_long_if( result==FD_EVENT_ALPENGLOW_VOTE_PROCESSING_RESULT_ACCEPTED, aggregation_start_time, 0L );
   ev.broadcast_start_time               = (ulong)broadcast_start_time;
-  ev.done_time                          = (ulong)fd_clock_tile_now( ctx->clock );
 
   if( FD_UNLIKELY( reason==FD_EVENT_ALPENGLOW_VOTE_REASON_REWARD_NO_CONNECTION ) ) {
     ulong                   reward_slot = ev.slot+AG_REWARD_SLOT_DELTA;
@@ -530,7 +562,6 @@ report_alpenglow_cert( fd_votor_tile_t * ctx,
   ev.processing_result    = result;
   ev.verify_start_time    = (ulong)verify_start_time;
   ev.broadcast_start_time = (ulong)broadcast_start_time;
-  ev.done_time            = (ulong)fd_clock_tile_now( ctx->clock );
 
   if( FD_UNLIKELY( !conn ) ) {
     ag_epoch_info_t const * epoch_info = fd_ptr_if( ev.slot>=ctx->next_epoch_slot, ctx->next_epoch_info, fd_ptr_if( ev.slot>=ctx->curr_epoch_slot, ctx->curr_epoch_info, ctx->prev_epoch_info ) );
@@ -663,7 +694,7 @@ quic_client_connect( fd_votor_tile_t *      ctx,
                      peer_t *               peer,
                      contact_info_t const * ci,
                      long                   now ) {
-  if( FD_UNLIKELY( ctx->halt_signing ) ) return; /* halted for an identity switch, and the TLS handshake must sign */
+  if( FD_UNLIKELY( ctx->keyswitch_state ) ) return; /* halted for an identity switch, and the TLS handshake must sign */
   peer_t const * self = peers_query( ctx->peers, ctx->id_key, NULL );
   if( FD_UNLIKELY( !self || peer==self ) ) return;
   if( FD_UNLIKELY( self->curr_rank==USHORT_MAX ) ) { /* not voting yet: only connect ahead, within QUIC_CLIENT_CONN_AHEAD_NS of our first ranked epoch */
@@ -734,6 +765,8 @@ quic_client_datagram_tx( fd_votor_tile_t *   ctx,
   ulong sz_l2  = sizeof(fd_ip4_udp_hdrs_t) + pkt_sz;
   fd_stem_publish( stem, OUT_IDX_NET, sig, ctx->net_out_chunk, sz_l2, fd_frag_meta_ctl( 0UL, 1, 1, 0 ), 0L, 0L );
   ctx->net_out_chunk = fd_dcache_compact_next( ctx->net_out_chunk, FD_NET_MTU, ctx->net_out_chunk0, ctx->net_out_wmark );
+  ctx->quic_client->metrics.net_tx_pkt_cnt++; /* bypasses fd_quic's aio send, which counts the rest */
+  ctx->quic_client->metrics.net_tx_byte_cnt += sz_l2-sizeof(fd_eth_hdr_t); /* IP bytes, as fd_quic counts */
   return pkt_num;
 }
 
@@ -910,7 +943,7 @@ quic_server_conn_new( fd_quic_conn_t * conn,
   fd_votor_tile_t * ctx  = _ctx;
   peer_t *          peer = peers_query( ctx->peers, *id_key, NULL );
   if( FD_LIKELY( ctx->curr_epoch_info ) && FD_UNLIKELY( !peer ) ) {
-    fd_quic_conn_close( conn, 0U );
+    fd_quic_conn_close( conn, QUIC_CLOSE_CODE_NOT_ADMITTED );
     return;
   }
   if( FD_UNLIKELY( peer && fd_clock_tile_now( ctx->clock )<peer->ban_ts+QUIC_BAN_TIMEOUT_NS ) ) {
@@ -1130,6 +1163,20 @@ load_keys( fd_votor_tile_t * ctx,
   ctx->auth_vtr_path_cnt = path_cnt;
 }
 
+/* Whether the identity this machine runs is ranked in an epoch. */
+static int
+is_ranked( fd_votor_tile_t const * ctx ) {
+  ag_epoch_info_t const * epoch_infos[3] = { ctx->prev_epoch_info, ctx->curr_epoch_info, ctx->next_epoch_info };
+  for( ulong i=0UL; i<3UL; i++ ) {
+    ag_epoch_info_t const * epoch_info = epoch_infos[ i ];
+    if( FD_UNLIKELY( !epoch_info ) ) continue;
+    for( ulong rank=0UL; rank<epoch_info->validator_cnt; rank++ ) {
+      if( FD_UNLIKELY( !memcmp( epoch_info->validators[ rank ].id_key, ctx->id_key.uc, sizeof(ag_id_key_t) ) ) ) return 1;
+    }
+  }
+  return 0;
+}
+
 static void
 update_own_rank( fd_votor_tile_t * ctx ) {
   ag_epoch_info_t const * epoch_infos[3] = { ctx->prev_epoch_info, ctx->curr_epoch_info, ctx->next_epoch_info };
@@ -1141,6 +1188,7 @@ update_own_rank( fd_votor_tile_t * ctx ) {
     for( ulong rank=0UL; rank<epoch_info->validator_cnt; rank++ ) {
       if( FD_UNLIKELY( !memcmp( epoch_info->validators[ rank ].id_key, ctx->id_key.uc, sizeof(ag_id_key_t) ) ) ) own_rank = (ushort)rank;
     }
+    if( FD_UNLIKELY( ctx->failover_enabled && !ctx->vote_authority ) ) own_rank = USHORT_MAX;
     ag_pool_set_rank ( ctx->pool,  epoch_slots[ i ], own_rank );
     ag_votor_set_rank( ctx->votor, epoch_slots[ i ], own_rank );
   }
@@ -1157,6 +1205,7 @@ update_own_bls_key( fd_votor_tile_t * ctx ) {
     for( ulong rank=0UL; rank<epoch_info->validator_cnt; rank++ ) {
       if( FD_UNLIKELY( !memcmp( epoch_info->validators[ rank ].id_key, ctx->id_key.uc, sizeof(ag_id_key_t) ) ) ) own_rank = (ushort)rank;
     }
+    if( FD_UNLIKELY( ctx->failover_enabled && !ctx->vote_authority ) ) own_rank = USHORT_MAX; /* with failover we stay unranked while we may not vote */
     uchar const * own_bls_key = NULL; /* NULL if we are not ranked or cannot sign with our key, in which case we do not vote */
     if( FD_LIKELY( own_rank!=USHORT_MAX ) ) {
       ag_validator_info_t const * validator = &epoch_info->validators[ own_rank ];
@@ -1179,7 +1228,7 @@ sign_vote( void *         signer_ctx,
            uchar const *  payload,
            ulong          payload_sz ) {
   fd_votor_tile_t * ctx = signer_ctx;
-  if( FD_UNLIKELY( ctx->halt_signing ) ) {
+  if( FD_UNLIKELY( ctx->keyswitch_state ) ) {
     memset( sig, 0, sizeof(fd_bls_sig_t) );
     return;
   }
@@ -1223,7 +1272,7 @@ write_vote_history( fd_votor_tile_t * ctx ) {
     if( FD_UNLIKELY( errno!=EINTR ) ) FD_LOG_ERR(( "ftruncate(%s) failed (%i-%s)", swp, errno, fd_io_strerror( errno ) ));
   }
 
-  if( FD_UNLIKELY( ctx->vote_history_pending ) ) {
+  if( FD_UNLIKELY( ctx->keyswitch_state==FD_KEYSWITCH_STATE_COMPLETED ) ) {
     FD_BASE58_ENCODE_32_BYTES( ctx->id_key_bak.uc, bak_b58 );
     char bak_swp[ PATH_MAX ];
     FD_TEST( fd_cstr_printf_check( bak_swp, PATH_MAX, NULL, "vote_history-%s.bin.swp", bak_b58 ) );
@@ -1233,7 +1282,6 @@ write_vote_history( fd_votor_tile_t * ctx ) {
       FD_LOG_ERR(( "renameat2(%s, %s) failed (%i-%s)", swp, bin, errno, fd_io_strerror( errno ) ));
     if( FD_UNLIKELY( syscall( SYS_renameat2, ctx->vote_history_fd_dir, bak_swp, ctx->vote_history_fd_dir, swp, 0 ) ) )
       FD_LOG_ERR(( "renameat2(%s, %s) failed (%i-%s)", bak_swp, swp, errno, fd_io_strerror( errno ) ));
-    ctx->vote_history_pending = 0;
   } else if( FD_UNLIKELY( syscall( SYS_renameat2, ctx->vote_history_fd_dir, swp, ctx->vote_history_fd_dir, bin, RENAME_EXCHANGE ) ) ) {
     FD_LOG_ERR(( "renameat2(%s, %s) failed (%i-%s)", swp, bin, errno, fd_io_strerror( errno ) ));
   }
@@ -1325,6 +1373,332 @@ rank_voters( ag_epoch_info_t *              epoch_info,
     epoch_info->total_stake += validator_info->stake;
   }
   return epoch_info;
+}
+
+/* Returns the highest slot whose window this identity may have led,
+   ULONG_MAX when there is none. */
+static ulong
+leader_floor( fd_votor_tile_t const * ctx ) {
+  if( ctx->last_leader_slot==ULONG_MAX ) return ctx->adopted_last_leader_slot;
+  if( ctx->adopted_last_leader_slot==ULONG_MAX ) return ctx->last_leader_slot;
+  return fd_ulong_max( ctx->last_leader_slot, ctx->adopted_last_leader_slot );
+}
+
+/* The end of the highest window in which our slot states may record a
+   vote that did not go out: under the restart floor, under the catch-up
+   floor, or dropped by this tile.  ULONG_MAX when there is none. */
+static ulong
+failover_unsent_bound( fd_votor_tile_t const * ctx ) {
+  ulong slots[ 3 ] = { ctx->vote_history_slot ? ctx->vote_history_slot-1UL : ULONG_MAX,
+                       ctx->catchup_vote_slot ? ctx->catchup_vote_slot-1UL : ULONG_MAX,
+                       ctx->highest_unsent_slot };
+  ulong bound = ULONG_MAX;
+  for( ulong i=0UL; i<3UL; i++ ) {
+    if( slots[ i ]==ULONG_MAX ) continue;
+    ulong end = ag_first_slot_in_window( slots[ i ] )+AG_SLOTS_PER_WINDOW-1UL;
+    bound = bound==ULONG_MAX ? end : fd_ulong_max( bound, end );
+  }
+  return bound;
+}
+
+/* Publishes a votor_hist snapshot message to the failover tile, see
+   fd_votor_hist_msg. */
+static void
+publish_hist( fd_votor_tile_t *   ctx,
+              fd_stem_context_t * stem,
+              int                 has_vote ) {
+  if( FD_UNLIKELY( ctx->hist_out_idx==ULONG_MAX ) ) return;
+  fd_votor_hist_msg_t * msg = fd_chunk_to_laddr( ctx->hist_out_mem, ctx->hist_out_chunk );
+  msg->identity    = ctx->id_key;
+  msg->replay_slot = ctx->highest_completed_slot ? ctx->highest_completed_slot : ULONG_MAX;
+  msg->root_slot   = ctx->root_slot;
+  msg->has_vote    = has_vote;
+  msg->ranked      = ctx->vote_authority && is_ranked( ctx );
+  msg->truncated   = ag_votor_hist_export( ctx->votor, leader_floor( ctx ), &msg->hist );
+  if( FD_UNLIKELY( msg->truncated && !ctx->hist_was_truncated ) ) FD_LOG_WARNING(( "vote history export dropped windows below slot %lu, finality is far behind our votes", ag_hist_first_slot( msg->hist.anchor ) ));
+  ctx->hist_was_truncated = msg->truncated;
+  ulong unsent = failover_unsent_bound( ctx );
+  if( FD_UNLIKELY( unsent!=ULONG_MAX && ( msg->hist.vote_bound==ULONG_MAX || msg->hist.vote_bound<unsent ) ) ) msg->hist.vote_bound = unsent;
+  msg->vote_slot   = ag_hist_tip( &msg->hist ); /* the failover tile checks the history ends here */
+  ulong tspub = fd_frag_meta_ts_comp( fd_tickcount() );
+  fd_stem_publish( stem, ctx->hist_out_idx, FD_VOTOR_HIST_SIG, ctx->hist_out_chunk, sizeof(fd_votor_hist_msg_t), 0UL, tspub, tspub );
+  ctx->hist_out_chunk = fd_dcache_compact_next( ctx->hist_out_chunk, sizeof(fd_votor_hist_msg_t), ctx->hist_out_chunk0, ctx->hist_out_wmark );
+  ctx->hist_seq       = stem->seqs[ ctx->hist_out_idx ];
+}
+
+/* Raises the adopted leader floor to the window of slot, so we do not
+   lead that window or below it. The floor can only rise. */
+static void
+raise_leader_floor( fd_votor_tile_t * ctx,
+                    ulong             slot ) {
+  if( FD_UNLIKELY( slot==ULONG_MAX ) ) return;
+  ulong window = ag_first_slot_in_window( slot );
+  if( FD_LIKELY( ctx->adopted_last_leader_slot==ULONG_MAX || ctx->adopted_last_leader_slot<window ) ) ctx->adopted_last_leader_slot = window;
+}
+
+/* An empty request is shorter than any serialized history */
+FD_STATIC_ASSERT( FD_VOTOR_ADOPT_EMPTY_SZ<AG_HIST_HDR_SZ, adopt_empty_sz );
+
+/* Adopts the peer's vote history, or an empty one, for the given target identity. */
+static fd_votor_adopt_result_t
+failover_adopt_hist( fd_votor_tile_t *   ctx,
+                     fd_pubkey_t const * target,
+                     uchar const *       req,
+                     ulong               req_sz ) {
+  fd_votor_adopt_result_t result = {
+    .result     = FD_VOTOR_ADOPT_ERR_DECODE,
+    .root       = ULONG_MAX,
+    .vote_slot  = ULONG_MAX,
+    .vote_bound = ULONG_MAX
+  };
+  ag_hist_t hist[1];
+  int       empty = req_sz==FD_VOTOR_ADOPT_EMPTY_SZ;
+
+  /* Decode the request. */
+  if( FD_UNLIKELY( !empty && ( req_sz>AG_HIST_SER_MAX || ag_hist_de( req, req_sz, hist ) ) ) ) {
+    FD_LOG_WARNING(( "failover: refusing a vote history of %lu bytes that does not decode", req_sz ));
+    return result;
+  }
+
+  /* Consensus must be up to adopt. */
+  result.result = FD_VOTOR_ADOPT_ERR_UNREPLAYED;
+  if( FD_UNLIKELY( !ctx->init ) ) {
+    FD_LOG_WARNING(( "failover: not adopting the vote history, consensus is not up yet" ));
+    return result;
+  }
+  result.result = FD_VOTOR_ADOPT_ERR_INVALID;
+
+  /* An empty request assigns the vote bound and leader floor to the given slot. */
+  if( FD_UNLIKELY( empty ) ) {
+    ulong bound = FD_LOAD( ulong, req );
+    if( FD_UNLIKELY( bound==ULONG_MAX ) ) {
+      FD_LOG_WARNING(( "failover: refusing an empty vote history that has no bound slot" ));
+      return result;
+    }
+    ag_votor_set_vote_bound( ctx->votor, bound );
+    raise_leader_floor( ctx, bound );
+    ctx->failover_hist_adopted = 1;
+    ctx->adopted_tip  = ULONG_MAX;
+    result.result     = FD_VOTOR_ADOPT_SUCCESS;
+    result.root       = ag_votor_metrics( ctx->votor ).highest_final_cert_slot;
+    result.vote_bound = ag_votor_get_vote_bound( ctx->votor );
+    FD_LOG_NOTICE(( "failover: starting from an empty vote history on anchor %lu, no vote at or below slot %lu", result.root, result.vote_bound ));
+    return result;
+  }
+
+  /* A non-empty history must have votes in it. */
+  ulong tip = ag_hist_tip( hist );
+  if( FD_UNLIKELY( tip==ULONG_MAX ) ) {
+    FD_LOG_WARNING(( "failover: refusing a vote history on anchor %lu that has no votes in it", hist->anchor ));
+    return result;
+  }
+
+  /* Reject a history older than the votes we sent as THIS identity. */
+  result.result = FD_VOTOR_ADOPT_ERR_STALE;
+  if( FD_UNLIKELY( ctx->last_vote_slot!=ULONG_MAX && tip<ctx->last_vote_slot && fd_pubkey_eq( target, &ctx->last_vote_key ) ) ) {
+    FD_LOG_WARNING(( "failover: refusing a vote history through slot %lu, this machine already voted as this identity through slot %lu", tip, ctx->last_vote_slot ));
+    return result;
+  }
+
+  /* Reject a finality anchor past the blocks we replayed. */
+  result.result = FD_VOTOR_ADOPT_ERR_UNREPLAYED_ROOT;
+  if( FD_UNLIKELY( ctx->highest_completed_slot && hist->anchor>ctx->highest_completed_slot ) ) {
+    FD_LOG_WARNING(( "failover: refusing a vote history on anchor %lu, replay has only reached slot %lu, retry the promotion once replay passes the anchor", hist->anchor, ctx->highest_completed_slot ));
+    return result;
+  }
+
+  /* Adopt the history, rejecting if it exceeds the slot state capacity. */
+  ulong conflicts = ag_votor_hist_adopt( ctx->votor, hist );
+  if( FD_UNLIKELY( conflicts==ULONG_MAX ) ) {
+    result.result = FD_VOTOR_ADOPT_ERR_CAPACITY;
+    FD_LOG_WARNING(( "failover: vote history exceeds the available slot state capacity, retry as consensus prunes old slots" ));
+    return result;
+  }
+  if( FD_UNLIKELY( conflicts ) ) FD_LOG_WARNING(( "adopted vote history disagrees with %lu of our own notar hashes, theirs were the ones sent", conflicts ));
+  ctx->failover_hist_adopted = 1;
+  ctx->adopted_tip           = tip;
+  raise_leader_floor( ctx, hist->last_leader_slot );
+  raise_leader_floor( ctx, ag_votor_get_vote_bound( ctx->votor ) );
+  result.result     = FD_VOTOR_ADOPT_SUCCESS;
+  result.root       = ag_votor_metrics( ctx->votor ).highest_final_cert_slot;
+  result.vote_slot  = tip;
+  result.vote_bound = ag_votor_get_vote_bound( ctx->votor );
+  if( FD_LIKELY( result.vote_bound==ULONG_MAX ) ) FD_LOG_NOTICE(( "failover: adopted a vote history through slot %lu, the anchor is now %lu", tip, result.root ));
+  else                                            FD_LOG_NOTICE(( "failover: adopted a vote history through slot %lu, the anchor is now %lu, no vote at or below slot %lu", tip, result.root, result.vote_bound ));
+  return result;
+}
+
+/* Applies the failover voting rule at the end of an identity switch.
+   Runs when the identity key actually changes and updates state. */
+static void
+failover_switched( fd_votor_tile_t * ctx ) {
+  /* Skip leader windows this identity has already led. */
+  ulong floor = leader_floor( ctx );
+  if( FD_UNLIKELY( ctx->adopted_last_leader_slot!=ULONG_MAX ) ) {
+    ulong next_window  = ag_first_slot_in_window( ctx->highest_parent_ready_slot )+AG_SLOTS_PER_WINDOW;
+    ulong floor_window = ag_first_slot_in_window( floor )+AG_SLOTS_PER_WINDOW;
+    if( FD_UNLIKELY( floor_window>next_window ) ) {
+      ctx->next_leader_slot = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, fd_ulong_max( fd_ulong_max( ctx->curr_epoch_slot, floor_window ), ctx->vote_history_slot ), &ctx->id_key );
+    }
+  }
+  int operator = !FD_VOLATILE_CONST( ctx->id_keyswitch->failover );
+  ctx->vote_authority        = ( operator || ctx->failover_hist_adopted );
+  ctx->installed_by_failover = !operator;
+
+  if( FD_UNLIKELY( ctx->vote_authority && !operator ) ) {
+    ulong slots[ 3 ] = { ctx->adopted_tip, ag_votor_get_vote_bound( ctx->votor ), floor };
+    for( ulong i=0UL; i<3UL; i++ ) {
+      if( FD_LIKELY( slots[ i ]!=ULONG_MAX ) ) ctx->highest_vote_or_lead_slot = fd_ulong_max( ctx->highest_vote_or_lead_slot, slots[ i ] );
+    }
+  }
+  if( FD_UNLIKELY( !operator ) ) {
+    FD_BASE58_ENCODE_32_BYTES( ctx->id_key.uc, id_key_b58 );
+    FD_LOG_NOTICE(( "failover: switched to identity `%s`, this machine %s", id_key_b58, ctx->vote_authority ? "votes as it" : "does not vote as it" ));
+  }
+  ctx->failover_hist_adopted = 0;
+  ctx->adopted_tip           = ULONG_MAX;
+  ctx->id_keyswitch->result  = ctx->hist_seq;
+}
+
+/* Tracks the slot replay completed and its root. */
+static void
+failover_slot_completed( fd_votor_tile_t *                  ctx,
+                         fd_replay_slot_completed_t const * slot_completed ) {
+  ctx->highest_completed_slot = fd_ulong_max( ctx->highest_completed_slot, slot_completed->slot );
+  if( FD_LIKELY( slot_completed->root_slot!=ULONG_MAX ) ) ctx->root_slot = slot_completed->root_slot;
+}
+
+/* Tracks a vote we built, sent or not, and publishes the history. */
+static void
+failover_after_vote( fd_votor_tile_t *   ctx,
+                     fd_stem_context_t * stem,
+                     ulong               vote_slot,
+                     int                 sent ) {
+  if( FD_LIKELY( sent ) ) {
+    if( FD_LIKELY( ctx->last_vote_slot==ULONG_MAX || vote_slot>ctx->last_vote_slot ) ) {
+      ctx->last_vote_slot = vote_slot;
+      ctx->last_vote_key  = ctx->id_key;
+    }
+  } else if( FD_UNLIKELY( ctx->highest_unsent_slot==ULONG_MAX || vote_slot>ctx->highest_unsent_slot ) ) {
+    ctx->highest_unsent_slot = vote_slot;
+  }
+  publish_hist( ctx, stem, sent );
+}
+
+/* Tracks our LEADER and publishes the history. */
+static void
+failover_after_leader( fd_votor_tile_t *   ctx,
+                       fd_stem_context_t * stem ) {
+  ctx->last_leader_slot = ctx->next_leader_slot;
+  publish_hist( ctx, stem, 0 );
+}
+
+/* failover_init initializes failover in the votor tile, all of it off
+   unless the topology has the failover links. */
+static void
+failover_init( fd_votor_tile_t *      ctx,
+               fd_topo_t const *      topo,
+               fd_topo_tile_t const * tile ) {
+  /* Without the failover links failover stays off. */
+  ulong failov_in_idx = fd_topo_find_tile_in_link ( topo, tile, "failov_votor", tile->kind_id );
+  ctx->hist_out_idx   = fd_topo_find_tile_out_link( topo, tile, "votor_hist",   tile->kind_id );
+  ctx->failov_out_idx = fd_topo_find_tile_out_link( topo, tile, "votor_failov", tile->kind_id );
+  ctx->failover_enabled = failov_in_idx!=ULONG_MAX;
+  if( FD_UNLIKELY( ( ctx->hist_out_idx!=ULONG_MAX )!=ctx->failover_enabled || ( ctx->failov_out_idx!=ULONG_MAX )!=ctx->failover_enabled ) ) {
+    FD_LOG_ERR(( "votor tile needs all of the failov_votor, votor_hist and votor_failov links or none of them" ));
+  }
+  if( FD_UNLIKELY( ctx->failover_enabled ) ) {
+    fd_topo_link_t const * hist_out = &topo->links[ tile->out_link_id[ ctx->hist_out_idx ] ];
+    ctx->hist_out_mem    = topo->workspaces[ topo->objs[ hist_out->dcache_obj_id ].wksp_id ].wksp;
+    ctx->hist_out_chunk0 = fd_dcache_compact_chunk0( ctx->hist_out_mem, hist_out->dcache );
+    ctx->hist_out_wmark  = fd_dcache_compact_wmark ( ctx->hist_out_mem, hist_out->dcache, hist_out->mtu );
+    ctx->hist_out_chunk  = ctx->hist_out_chunk0;
+    fd_topo_link_t const * failov_out = &topo->links[ tile->out_link_id[ ctx->failov_out_idx ] ];
+    ctx->failov_out_mem    = topo->workspaces[ topo->objs[ failov_out->dcache_obj_id ].wksp_id ].wksp;
+    ctx->failov_out_chunk0 = fd_dcache_compact_chunk0( ctx->failov_out_mem, failov_out->dcache );
+    ctx->failov_out_wmark  = fd_dcache_compact_wmark ( ctx->failov_out_mem, failov_out->dcache, failov_out->mtu );
+    ctx->failov_out_chunk  = ctx->failov_out_chunk0;
+  }
+
+  ctx->installed_by_failover    = 0;
+  ctx->vote_authority           = 1;
+  ctx->highest_unsent_slot      = ULONG_MAX;
+  ctx->failover_hist_adopted    = 0;
+  ctx->adopted_tip              = ULONG_MAX;
+  ctx->hist_was_truncated       = 0;
+  ctx->last_leader_slot         = ULONG_MAX;
+  ctx->adopted_last_leader_slot = ULONG_MAX;
+  ctx->last_vote_slot           = ULONG_MAX;
+  ctx->root_slot                = ULONG_MAX;
+  ctx->adopt_req_sz             = 0UL;
+  ctx->hist_seq                 = 0UL;
+  ctx->highest_completed_slot   = 0UL;
+}
+
+/* Copies an adoption request from the failover tile. */
+static void
+failover_adopt_copy( fd_votor_tile_t * ctx,
+                     ulong             in_idx,
+                     ulong             chunk,
+                     ulong             sz ) {
+  ctx->adopt_req_sz = sz;
+  if( FD_LIKELY( sz<=sizeof(ctx->adopt_req) ) ) fd_memcpy( ctx->adopt_req, fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk ), sz );
+}
+
+/* Responds to an adoption request, echoing its sequence number. */
+static void
+failover_adopt_response( fd_votor_tile_t *   ctx,
+                       ulong               sig,
+                       fd_stem_context_t * stem ) {
+  fd_votor_adopt_result_t result;
+  if( FD_UNLIKELY( ctx->adopt_req_sz<FD_VOTOR_ADOPT_REQ_HDR_SZ || ctx->adopt_req_sz>sizeof(ctx->adopt_req) ) ) {
+    FD_LOG_WARNING(( "failover: refusing a vote history adoption of %lu bytes, it has no target identity", ctx->adopt_req_sz ));
+    result = (fd_votor_adopt_result_t){
+      .result     = FD_VOTOR_ADOPT_ERR_DECODE,
+      .root       = ULONG_MAX,
+      .vote_slot  = ULONG_MAX,
+      .vote_bound = ULONG_MAX
+    };
+  } else if( FD_UNLIKELY( ctx->keyswitch_state==FD_KEYSWITCH_STATE_SWITCH_PENDING ||
+                          fd_keyswitch_state_query( ctx->id_keyswitch )==FD_KEYSWITCH_STATE_SWITCH_PENDING ) ) {
+    FD_LOG_WARNING(( "failover: rejecting a vote history adoption, an identity switch is in progress" ));
+    result = (fd_votor_adopt_result_t){
+      .result     = FD_VOTOR_ADOPT_ERR_INVALID,
+      .root       = ULONG_MAX,
+      .vote_slot  = ULONG_MAX,
+      .vote_bound = ULONG_MAX
+    };
+  } else if( FD_UNLIKELY( ctx->vote_authority && ( ctx->installed_by_failover || is_ranked( ctx ) ) ) ) {
+    FD_LOG_WARNING(( "failover: rejecting a vote history adoption, this machine votes as its identity" ));
+    result = (fd_votor_adopt_result_t){
+      .result=FD_VOTOR_ADOPT_ERR_INVALID,
+      .root=ULONG_MAX,
+      .vote_slot=ULONG_MAX,
+      .vote_bound=ULONG_MAX
+    };
+  } else {
+    ulong boot_bound = ULONG_MAX;
+    ag_hist_t local;
+    ag_votor_hist_export( ctx->votor, ULONG_MAX, &local );
+    ulong tip = ag_hist_tip( &local );
+    if( tip!=ULONG_MAX ) boot_bound = ag_first_slot_in_window( tip )+AG_SLOTS_PER_WINDOW-1UL;
+    result = failover_adopt_hist( ctx, (fd_pubkey_t const *)ctx->adopt_req, ctx->adopt_req+FD_VOTOR_ADOPT_REQ_HDR_SZ,
+                                  ctx->adopt_req_sz-FD_VOTOR_ADOPT_REQ_HDR_SZ );
+    if( FD_LIKELY( result.result==FD_VOTOR_ADOPT_SUCCESS ) ) {
+      if( boot_bound!=ULONG_MAX ) {
+        ag_votor_set_vote_bound( ctx->votor, boot_bound );
+        raise_leader_floor( ctx, boot_bound );
+        result.vote_bound = ag_votor_get_vote_bound( ctx->votor );
+      }
+      ctx->vote_authority = 0;
+      update_own_rank( ctx );
+      update_own_bls_key( ctx );
+    }
+  }
+  fd_memcpy( fd_chunk_to_laddr( ctx->failov_out_mem, ctx->failov_out_chunk ), &result, sizeof(result) );
+  ulong tspub = fd_frag_meta_ts_comp( fd_tickcount() );
+  fd_stem_publish( stem, ctx->failov_out_idx, sig, ctx->failov_out_chunk, sizeof(result), 0UL, tspub, tspub );
+  ctx->failov_out_chunk = fd_dcache_compact_next( ctx->failov_out_chunk, sizeof(result), ctx->failov_out_chunk0, ctx->failov_out_wmark );
 }
 
 static void
@@ -1483,6 +1857,7 @@ handle_epoch( fd_votor_tile_t *           ctx,
   ctx->ns_per_slot     = (long)msg->ns_per_slot;
   ctx->slots_per_epoch = msg->epoch_schedule.slots_per_epoch;
 
+  if( FD_UNLIKELY( ctx->failover_enabled && !ctx->vote_authority ) ) own_rank = USHORT_MAX;
   ag_pool_advance_epoch ( ctx->pool,  epoch_info,       own_rank, msg->start_slot );
   ag_votor_advance_epoch( ctx->votor, ctx->ns_per_slot, own_rank, msg->start_slot, NULL );
   update_own_bls_key( ctx );
@@ -1564,6 +1939,7 @@ handle_replay( fd_votor_tile_t *           ctx,
     fd_replay_slot_completed_t const * slot_completed  = &replay->slot_completed;
     ag_block_id_t                      block_id        = ag_block_id( slot_completed->slot,        slot_completed->block_id.uc        );
     ag_block_id_t                      parent_block_id = ag_block_id( slot_completed->parent_slot, slot_completed->parent_block_id.uc );
+    if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_slot_completed( ctx, slot_completed );
     if( FD_UNLIKELY( ag_pool_finalized_slot( ctx->pool )==ULONG_MAX ) ) {
       ctx->boot_block_id = block_id;
 
@@ -1617,7 +1993,7 @@ handle_replay( fd_votor_tile_t *           ctx,
      leader, built them from ours), so skip re-verifying them. */
   ag_cert_t *  cert = &ctx->scratch.cert;
   fd_bls_sig_t sig_aff[1];
-  if( footer->has_fast_final_cert ) {
+  if( FD_LIKELY( footer->has_fast_final_cert ) ) {
     *cert = (ag_cert_t){ .kind = AG_CERT_KIND_FAST_FINAL, .fast_final = { .slot = footer->fast_final_cert.slot, .shred_version = ctx->shred_version } };
     memcpy( cert->fast_final.block_hash, footer->fast_final_cert.block_id.uc, sizeof(ag_block_hash_t) );
     fd_bls_set_copy( cert->fast_final.agg.set, footer->fast_final_cert.signer_set );
@@ -1625,7 +2001,7 @@ handle_replay( fd_votor_tile_t *           ctx,
     blst_p2_from_affine( &cert->fast_final.agg.sig, sig_aff );
     ag_pool_add_cert( ctx->pool, cert, 1, ctx->scratch.bad );
     if( FD_UNLIKELY( !fd_bls_set_is_null( ctx->scratch.bad ) ) ) ban_bad_ranks( ctx, ctx->scratch.bad, cert->fast_final.slot );
-  } else if( footer->has_final_cert ) {
+  } else if( FD_LIKELY( footer->has_final_cert ) ) {
     *cert = (ag_cert_t){ .kind = AG_CERT_KIND_FINAL, .final = { .slot = footer->final_cert.slot, .shred_version = ctx->shred_version } };
     fd_bls_set_copy( cert->final.agg.set, footer->final_cert.signer_set );
     blst_p2_uncompress( sig_aff, footer->final_cert.sig );
@@ -1746,7 +2122,7 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
 
     /* Halt signing at first. */
 
-    ctx->halt_signing = 1;
+    ctx->keyswitch_state = FD_KEYSWITCH_STATE_SWITCH_PENDING;
 
     /* If votes and pool events drained close quic conns and update
        leader tracking.  The pool queue drains only under ctx->init,
@@ -1769,7 +2145,7 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
          at unhalt, so a restart before then finds no file and refuses to
          boot rather than reading an empty one as never voted. */
 
-      if( FD_LIKELY( ctx->vote_history_fd_dir!=-1 && memcmp( ctx->id_key.uc, ctx->id_keyswitch->bytes, sizeof(fd_pubkey_t) ) ) ) {
+      if( FD_LIKELY( ctx->vote_history_fd_dir!=-1 ) ) {
         FD_BASE58_ENCODE_32_BYTES( ctx->id_key.uc,           id_key_b58 );
         FD_BASE58_ENCODE_32_BYTES( ctx->id_keyswitch->bytes, switch_b58 );
         FD_BASE58_ENCODE_32_BYTES( ctx->id_key_bak.uc,       spare_b58  );
@@ -1805,7 +2181,6 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
         ctx->vote_history_fd_swp   = fd;
         ctx->id_key_bak            = ctx->id_key;
         ctx->vote_history_bak_full = 1;
-        ctx->vote_history_pending  = 1;
       }
       memcpy( ctx->id_key.uc, ctx->id_keyswitch->bytes, sizeof(fd_pubkey_t) );
       ctx->vote_history_slot         = fd_ulong_max( FD_LOAD( ulong, ctx->id_keyswitch->bytes+32UL ), ag_first_slot_in_window( ctx->highest_vote_or_lead_slot )+AG_SLOTS_PER_WINDOW );
@@ -1842,6 +2217,8 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
 
       ulong next_window = ag_first_slot_in_window( ctx->highest_parent_ready_slot )+AG_SLOTS_PER_WINDOW;
       ctx->next_leader_slot = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, fd_ulong_max( fd_ulong_max( ctx->curr_epoch_slot, next_window ), ctx->vote_history_slot ), &ctx->id_key );
+      if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_switched( ctx );
+      ctx->keyswitch_state  = FD_KEYSWITCH_STATE_COMPLETED;
       fd_keyswitch_state( ctx->id_keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
     }
   }
@@ -1850,11 +2227,11 @@ during_housekeeping( fd_votor_tile_t * ctx ) {
      Votor signs nothing in slots it already voted in. */
 
   if( FD_UNLIKELY( fd_keyswitch_state_query( ctx->id_keyswitch )==FD_KEYSWITCH_STATE_UNHALT_PENDING ) ) {
-    FD_CHECK_CRIT( ctx->halt_signing, "state machine corruption" );
+    FD_CHECK_CRIT( ctx->keyswitch_state==FD_KEYSWITCH_STATE_COMPLETED, "state machine corruption" );
     load_keys( ctx, ctx->auth_vtr_path_cnt );
-    ctx->halt_signing = 0;
     ctx->vote_history_slot = fd_ulong_max( ctx->vote_history_slot, ag_first_slot_in_window( ctx->highest_vote_or_lead_slot )+AG_SLOTS_PER_WINDOW );
     if( FD_LIKELY( ctx->vote_history_fd_dir!=-1 ) ) write_vote_history( ctx ); /* the sign tile has the new key, so its floor is on disk before it votes */
+    ctx->keyswitch_state = FD_KEYSWITCH_STATE_UNLOCKED;
     update_own_rank( ctx );
     update_own_bls_key( ctx );
     ag_pool_standstill_iter_init( ctx->standstill_iter, ctx->pool ); /* its next vote was copied as the old identity */
@@ -1914,7 +2291,89 @@ metrics_write( fd_votor_tile_t * ctx ) {
   ulong rank = self && self->curr_rank!=USHORT_MAX ? self->curr_rank : ULONG_MAX;
   FD_MGAUGE_SET( VOTOR, RANK, rank );
 
-  FD_MGAUGE_SET( VOTOR, PEER_CONN_OPEN, ctx->quic_client->metrics.conn_state_cnt[ FD_QUIC_CONN_STATE_ACTIVE ] );
+
+  /* QUIC client (outbound conns) */
+
+  FD_MCNT_SET        ( VOTOR, CLIENT_PKT_RX_BYTES,                 ctx->quic_client->metrics.net_rx_byte_cnt+sizeof(fd_eth_hdr_t)*ctx->quic_client->metrics.net_rx_pkt_cnt );
+  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_FRAME_RX,                     ctx->quic_client->metrics.frame_rx_cnt            );
+  FD_MCNT_SET        ( VOTOR, CLIENT_PKT_RX,                       ctx->quic_client->metrics.net_rx_pkt_cnt          );
+  FD_MCNT_SET        ( VOTOR, CLIENT_STREAM_RX_BYTES,              ctx->quic_client->metrics.stream_rx_byte_cnt      );
+  FD_MCNT_SET        ( VOTOR, CLIENT_STREAM_RX,                    ctx->quic_client->metrics.stream_rx_event_cnt     );
+  FD_MCNT_SET        ( VOTOR, CLIENT_PKT_TX,                       ctx->quic_client->metrics.net_tx_pkt_cnt          );
+  FD_MCNT_SET        ( VOTOR, CLIENT_PKT_TX_BYTES,                 ctx->quic_client->metrics.net_tx_byte_cnt+sizeof(fd_eth_hdr_t)*ctx->quic_client->metrics.net_tx_pkt_cnt );
+  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_ACK_PROCESSED,            ctx->quic_client->metrics.ack_tx                  );
+  FD_MGAUGE_ENUM_COPY( VOTOR, CLIENT_CONN_USED,                    (ctx->quic_client->metrics.conn_state_cnt+1)      ); /* skip FD_QUIC_CONN_STATE_INVALID (free slots) */
+  FD_MGAUGE_SET      ( VOTOR, CLIENT_CONN_FREE,                    ctx->quic_client->limits.conn_cnt-ctx->quic_client->metrics.conn_alloc_cnt );
+  FD_MGAUGE_SET      ( VOTOR, CLIENT_CONN_CAPACITY,                ctx->quic_client->limits.conn_cnt                 );
+  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_CREATED,                 ctx->quic_client->metrics.conn_created_cnt        );
+  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_CLOSED,                  ctx->quic_client->metrics.conn_closed_cnt         );
+  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_ABORTED,                 ctx->quic_client->metrics.conn_aborted_cnt        );
+  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_TIMED_OUT,               ctx->quic_client->metrics.conn_timeout_cnt        );
+  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_NO_SLOT_REJECTED,        ctx->quic_client->metrics.conn_err_no_slots_cnt   );
+  FD_MCNT_SET        ( VOTOR, CLIENT_CONN_RETRY_REJECTED,          ctx->quic_client->metrics.conn_err_retry_fail_cnt );
+  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_DECRYPT_FAILED,           ctx->quic_client->metrics.pkt_decrypt_fail_cnt    );
+  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_NO_KEY_DROPPED,           ctx->quic_client->metrics.pkt_no_key_cnt          );
+  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_NO_CONN_DROPPED,          ctx->quic_client->metrics.pkt_no_conn_cnt         );
+  ulong pkt_drop_client[ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_CNT ] = {
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_UNDERSIZE_IDX           ] = ctx->quic_client->metrics.pkt_undersz_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_OVERSIZE_IDX            ] = ctx->quic_client->metrics.pkt_oversz_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_SRC_IP_MISMATCH_IDX     ] = ctx->quic_client->metrics.pkt_wrong_src_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_HEADER_INVALID_IDX      ] = ctx->quic_client->metrics.pkt_quic_hdr_err_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_NET_HEADER_INVALID_IDX  ] = ctx->quic_client->metrics.pkt_net_hdr_err_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_VERSION_UNSUPPORTED_IDX ] = ctx->quic_client->metrics.pkt_verneg_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_DUPLICATE_IDX           ] = ctx->quic_client->metrics.pkt_dup_cnt,
+  };
+  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_DROPPED,                  pkt_drop_client                             );
+  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_META_ACQUIRE_ATTEMPTED,   ctx->quic_client->metrics.frame_tx_alloc_cnt      );
+  FD_MCNT_ENUM_COPY  ( VOTOR, CLIENT_PKT_RETRANSMITTED,            ctx->quic_client->metrics.pkt_retransmissions_cnt );
+  FD_MCNT_SET        ( VOTOR, CLIENT_HANDSHAKE_CREATED,            ctx->quic_client->metrics.hs_created_cnt          );
+  FD_MCNT_SET        ( VOTOR, CLIENT_HANDSHAKE_POOL_FULL_REJECTED, ctx->quic_client->metrics.hs_err_alloc_fail_cnt   );
+  FD_MCNT_SET        ( VOTOR, CLIENT_HANDSHAKE_EVICTED,            ctx->quic_client->metrics.hs_evicted_cnt          );
+  FD_MCNT_SET        ( VOTOR, CLIENT_FRAME_PARSE_FAILED,           ctx->quic_client->metrics.frame_rx_err_cnt        );
+  FD_MHIST_COPY      ( VOTOR, CLIENT_SERVICE_DURATION_NANOS,       ctx->quic_client->metrics.service_duration        );
+  FD_MHIST_COPY      ( VOTOR, CLIENT_PKT_RX_DURATION_NANOS,        ctx->quic_client->metrics.receive_duration        );
+
+  /* QUIC server (inbound conns) */
+
+  FD_MCNT_SET        ( VOTOR, SERVER_PKT_RX_BYTES,                 ctx->quic_server->metrics.net_rx_byte_cnt+sizeof(fd_eth_hdr_t)*ctx->quic_server->metrics.net_rx_pkt_cnt );
+  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_FRAME_RX,                     ctx->quic_server->metrics.frame_rx_cnt            );
+  FD_MCNT_SET        ( VOTOR, SERVER_PKT_RX,                       ctx->quic_server->metrics.net_rx_pkt_cnt          );
+  FD_MCNT_SET        ( VOTOR, SERVER_STREAM_RX_BYTES,              ctx->quic_server->metrics.stream_rx_byte_cnt      );
+  FD_MCNT_SET        ( VOTOR, SERVER_STREAM_RX,                    ctx->quic_server->metrics.stream_rx_event_cnt     );
+  FD_MCNT_SET        ( VOTOR, SERVER_PKT_TX,                       ctx->quic_server->metrics.net_tx_pkt_cnt          );
+  FD_MCNT_SET        ( VOTOR, SERVER_PKT_TX_BYTES,                 ctx->quic_server->metrics.net_tx_byte_cnt+sizeof(fd_eth_hdr_t)*ctx->quic_server->metrics.net_tx_pkt_cnt );
+  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_ACK_PROCESSED,            ctx->quic_server->metrics.ack_tx                  );
+  FD_MGAUGE_ENUM_COPY( VOTOR, SERVER_CONN_USED,                    (ctx->quic_server->metrics.conn_state_cnt+1)      ); /* skip FD_QUIC_CONN_STATE_INVALID (free slots) */
+  FD_MGAUGE_SET      ( VOTOR, SERVER_CONN_FREE,                    ctx->quic_server->limits.conn_cnt-ctx->quic_server->metrics.conn_alloc_cnt );
+  FD_MGAUGE_SET      ( VOTOR, SERVER_CONN_CAPACITY,                ctx->quic_server->limits.conn_cnt                 );
+  FD_MCNT_SET        ( VOTOR, SERVER_CONN_CREATED,                 ctx->quic_server->metrics.conn_created_cnt        );
+  FD_MCNT_SET        ( VOTOR, SERVER_CONN_CLOSED,                  ctx->quic_server->metrics.conn_closed_cnt         );
+  FD_MCNT_SET        ( VOTOR, SERVER_CONN_ABORTED,                 ctx->quic_server->metrics.conn_aborted_cnt        );
+  FD_MCNT_SET        ( VOTOR, SERVER_CONN_TIMED_OUT,               ctx->quic_server->metrics.conn_timeout_cnt        );
+  FD_MCNT_SET        ( VOTOR, SERVER_CONN_NO_SLOT_REJECTED,        ctx->quic_server->metrics.conn_err_no_slots_cnt   );
+  FD_MCNT_SET        ( VOTOR, SERVER_CONN_RETRY_REJECTED,          ctx->quic_server->metrics.conn_err_retry_fail_cnt );
+  FD_MCNT_SET        ( VOTOR, SERVER_CONN_RETRY_EXPIRED_REJECTED,  ctx->quic_server->metrics.conn_err_retry_expired_cnt );
+  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_DECRYPT_FAILED,           ctx->quic_server->metrics.pkt_decrypt_fail_cnt    );
+  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_NO_KEY_DROPPED,           ctx->quic_server->metrics.pkt_no_key_cnt          );
+  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_NO_CONN_DROPPED,          ctx->quic_server->metrics.pkt_no_conn_cnt         );
+  ulong pkt_drop_server[ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_CNT ] = {
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_UNDERSIZE_IDX           ] = ctx->quic_server->metrics.pkt_undersz_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_OVERSIZE_IDX            ] = ctx->quic_server->metrics.pkt_oversz_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_SRC_IP_MISMATCH_IDX     ] = ctx->quic_server->metrics.pkt_wrong_src_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_HEADER_INVALID_IDX      ] = ctx->quic_server->metrics.pkt_quic_hdr_err_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_NET_HEADER_INVALID_IDX  ] = ctx->quic_server->metrics.pkt_net_hdr_err_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_VERSION_UNSUPPORTED_IDX ] = ctx->quic_server->metrics.pkt_verneg_cnt,
+    [ FD_METRICS_ENUM_QUIC_PKT_DROP_REASON_V_DUPLICATE_IDX           ] = ctx->quic_server->metrics.pkt_dup_cnt,
+  };
+  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_DROPPED,                  pkt_drop_server                             );
+  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_META_ACQUIRE_ATTEMPTED,   ctx->quic_server->metrics.frame_tx_alloc_cnt      );
+  FD_MCNT_ENUM_COPY  ( VOTOR, SERVER_PKT_RETRANSMITTED,            ctx->quic_server->metrics.pkt_retransmissions_cnt );
+  FD_MCNT_SET        ( VOTOR, SERVER_HANDSHAKE_CREATED,            ctx->quic_server->metrics.hs_created_cnt          );
+  FD_MCNT_SET        ( VOTOR, SERVER_HANDSHAKE_POOL_FULL_REJECTED, ctx->quic_server->metrics.hs_err_alloc_fail_cnt   );
+  FD_MCNT_SET        ( VOTOR, SERVER_HANDSHAKE_EVICTED,            ctx->quic_server->metrics.hs_evicted_cnt          );
+  FD_MCNT_SET        ( VOTOR, SERVER_FRAME_PARSE_FAILED,           ctx->quic_server->metrics.frame_rx_err_cnt        );
+  FD_MHIST_COPY      ( VOTOR, SERVER_SERVICE_DURATION_NANOS,       ctx->quic_server->metrics.service_duration        );
+  FD_MHIST_COPY      ( VOTOR, SERVER_PKT_RX_DURATION_NANOS,        ctx->quic_server->metrics.receive_duration        );
 }
 
 /* cert_tx_skip returns 1 if a cert or standstill vote for slot should
@@ -1992,8 +2451,9 @@ after_credit( fd_votor_tile_t *   ctx,
     ctx->next_leader_slot = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, ag_first_slot_in_window( ctx->next_leader_slot )+AG_SLOTS_PER_WINDOW, &ctx->id_key );
   }
   ag_block_id_t parent = { .slot = ULONG_MAX }; /* never will be leader, schedule exhausted, or the pool has not granted parent ready yet */
-  if( FD_LIKELY( ctx->next_leader_slot!=ULONG_MAX ) ) parent = ag_pool_wait_for_parent_ready( ctx->pool, ctx->next_leader_slot );
-  if( FD_UNLIKELY( parent.slot!=ULONG_MAX && !ctx->halt_signing ) ) {
+  if( FD_LIKELY( ctx->next_leader_slot!=ULONG_MAX && ( !ctx->failover_enabled || ctx->vote_authority ) ) )
+    parent = ag_pool_wait_for_parent_ready( ctx->pool, ctx->next_leader_slot );
+  if( FD_UNLIKELY( parent.slot!=ULONG_MAX && !ctx->keyswitch_state ) ) {
     ctx->highest_vote_or_lead_slot = fd_ulong_max( ctx->highest_vote_or_lead_slot, ag_first_slot_in_window( ctx->next_leader_slot )+AG_SLOTS_PER_WINDOW-1UL );
     if( FD_LIKELY( ctx->vote_history_fd_dir!=-1 ) ) write_vote_history( ctx ); /* a restart does not lead the window again */
     fd_votor_msg_t * chunk = fd_chunk_to_laddr( ctx->votor_out_mem, ctx->votor_out_chunk );
@@ -2004,6 +2464,7 @@ after_credit( fd_votor_tile_t *   ctx,
     ulong reward_slot = fd_ulong_sat_sub( ctx->next_leader_slot, FD_NUM_SLOTS_FOR_REWARD );
     for( ulong i=0UL; i<AG_SLOTS_PER_WINDOW; i++ ) publish_reward_cert( ctx, stem, reward_slot+i );
 
+    if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_after_leader( ctx, stem );
     ctx->next_leader_slot = fd_multi_epoch_leaders_get_next_slot( ctx->mleaders, ag_first_slot_in_window( ctx->next_leader_slot )+AG_SLOTS_PER_WINDOW, &ctx->id_key );
     *charge_busy = 1;
   }
@@ -2181,7 +2642,8 @@ after_credit( fd_votor_tile_t *   ctx,
     ag_epoch_info_t const * epoch_info = fd_ptr_if( vote_slot>=ctx->next_epoch_slot, ctx->next_epoch_info, fd_ptr_if( vote_slot>=ctx->curr_epoch_slot, ctx->curr_epoch_info, ctx->prev_epoch_info ) );
     ulong                   rank       = ag_vote_rank( &ctx->scratch.vote );
     ctx->highest_vote_or_lead_slot = fd_ulong_max( ctx->highest_vote_or_lead_slot, vote_slot );
-    if( FD_LIKELY( epoch_info && rank<epoch_info->validator_cnt && vote_slot>=ctx->vote_history_slot && vote_slot>=ctx->catchup_vote_slot && !blst_p2_affine_is_inf( ag_vote_sig( &ctx->scratch.vote ) ) ) ) {
+    int sent = epoch_info && rank<epoch_info->validator_cnt && vote_slot>=ctx->vote_history_slot && vote_slot>=ctx->catchup_vote_slot && !blst_p2_affine_is_inf( ag_vote_sig( &ctx->scratch.vote ) );
+    if( FD_LIKELY( sent ) ) {
       if( FD_LIKELY( ctx->vote_history_fd_dir!=-1 ) ) write_vote_history( ctx );
       ulong ser_sz               = ag_vote_ser( &ctx->scratch.vote, ctx->scratch.ser );
       long  broadcast_start_time = fd_clock_tile_now( ctx->clock );
@@ -2235,6 +2697,7 @@ after_credit( fd_votor_tile_t *   ctx,
       report_alpenglow_vote( ctx, NULL, &ctx->scratch.vote, ctx->scratch.ser[ 1 ], result, quorum_reached, FD_EVENT_ALPENGLOW_VOTE_REASON_BLOCK_REPLAYED+reason, aggregation_start_time, broadcast_start_time, reward_leader );
       if( FD_UNLIKELY( reward_leader && ( !reward_leader->tx_conn || reward_leader->tx_conn->state!=FD_QUIC_CONN_STATE_ACTIVE ) ) ) report_alpenglow_vote( ctx, NULL, &ctx->scratch.vote, ctx->scratch.ser[ 1 ], result, 0, FD_EVENT_ALPENGLOW_VOTE_REASON_REWARD_NO_CONNECTION, 0L, 0L, reward_leader );
     }
+    if( FD_UNLIKELY( ctx->failover_enabled ) ) failover_after_vote( ctx, stem, vote_slot, sent );
     *opt_poll_in = 0;
     *charge_busy = 1;
   }
@@ -2280,7 +2743,7 @@ before_frag( fd_votor_tile_t * ctx,
   case IN_KIND_IPECHO:
     return 0;
   case IN_KIND_NET:
-    if( FD_UNLIKELY( !ctx->curr_epoch_info || ctx->halt_signing ) ) return 1; /* halted, no TLS handshake may sign */
+    if( FD_UNLIKELY( !ctx->curr_epoch_info || ctx->keyswitch_state ) ) return 1; /* halted, no TLS handshake may sign */
     return fd_disco_netmux_sig_proto( sig )!=DST_PROTO_VOTOR;
   case IN_KIND_REPLAY:
     if( FD_UNLIKELY( sig!=REPLAY_SIG_SLOT_COMPLETED && sig!=REPLAY_SIG_SLOT_DEAD ) ) {
@@ -2298,6 +2761,11 @@ before_frag( fd_votor_tile_t * ctx,
     }
     if( FD_UNLIKELY( !ctx->curr_epoch_info ) ) return -1;
     ctx->replay_in_seq = seq+1UL;
+    return 0;
+  case IN_KIND_FAILOV:
+    /* Drain votes and pool events produced under the current identity
+       before changing the history or removing its rank. */
+    if( FD_UNLIKELY( ctx->init && ( ag_votor_metrics( ctx->votor ).vote_events_cnt || ag_pool_metrics( ctx->pool ).pool_events_cnt ) ) ) return -1;
     return 0;
   default:
     FD_LOG_ERR(( "unexpected in_kind %d", ctx->in_kind[ in_idx ] ));
@@ -2329,6 +2797,9 @@ during_frag( fd_votor_tile_t * ctx,
     break;
   case IN_KIND_REPLAY:
     handle_replay( ctx, sig, fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk ) );
+    break;
+  case IN_KIND_FAILOV:
+    failover_adopt_copy( ctx, in_idx, chunk, sz );
     break;
   default:
     FD_LOG_ERR(( "unexpected in_kind %d", ctx->in_kind[ in_idx ] ));
@@ -2382,6 +2853,10 @@ after_frag( fd_votor_tile_t *   ctx,
   }
   case IN_KIND_REPLAY:
     /* reliable link, handled in during_frag */
+    if( FD_UNLIKELY( ctx->failover_enabled && sig==REPLAY_SIG_SLOT_COMPLETED ) ) publish_hist( ctx, stem, 0 ); /* keeps the failover deadlines ticking */
+    break;
+  case IN_KIND_FAILOV:
+    failover_adopt_response( ctx, sig, stem );
     break;
   default:
     FD_LOG_ERR(( "unexpected in_kind %d", ctx->in_kind[ in_idx ] ));
@@ -2409,7 +2884,6 @@ privileged_init( fd_topo_t const *      topo,
   ctx->vote_history_fd_bak       = -1;
   ctx->id_key_bak                = ctx->id_key;
   ctx->vote_history_bak_full     = 0;
-  ctx->vote_history_pending      = 0;
   ctx->vote_history_slot         = 0UL;
   ctx->highest_vote_or_lead_slot = 0UL;
   if( FD_LIKELY( tile->votor.vote_history_path[ 0 ] ) ) {
@@ -2429,18 +2903,19 @@ privileged_init( fd_topo_t const *      topo,
        another name, like the .bak a set-identity away from it saves, or
        the file an earlier version renamed to the new identity. */
 
+    int should_scan = strcmp( tile->votor.identity_key_path, FD_KEYLOAD_FAILOVER_JUNK );
     if( FD_UNLIKELY( -1==faccessat( ctx->vote_history_fd_dir, bin, F_OK, 0 ) ) ) {
       if( FD_UNLIKELY( errno!=ENOENT ) ) FD_LOG_ERR(( "faccessat(`%s/%s`) failed (%i-%s)", tile->votor.vote_history_path, bin, errno, fd_io_strerror( errno ) ));
-      DIR * dir = opendir( tile->votor.vote_history_path );
-      if( FD_UNLIKELY( !dir ) ) FD_LOG_ERR(( "opendir(`%s`) failed (%i-%s)", tile->votor.vote_history_path, errno, fd_io_strerror( errno ) ));
+      DIR * dir = should_scan ? opendir( tile->votor.vote_history_path ) : NULL;
+      if( FD_UNLIKELY( should_scan && !dir ) ) FD_LOG_ERR(( "opendir(`%s`) failed (%i-%s)", tile->votor.vote_history_path, errno, fd_io_strerror( errno ) ));
       errno = 0;
-      for( struct dirent * ent; (ent = readdir( dir )); ) {
+      for( struct dirent * ent; dir && (ent = readdir( dir )); ) {
         if( FD_LIKELY( strncmp( ent->d_name, "vote_history-", sizeof("vote_history-")-1UL ) ) ) continue;
         FD_LOG_ERR(( "Booting as %s, but detected %s in %s, which is missing %s. Please either copy %s into %s or remove the vote_history-* files there if you wish to boot without a vote history file.",
                      id_key_b58, ent->d_name, tile->votor.vote_history_path, bin, bin, tile->votor.vote_history_path ));
       }
       if( FD_UNLIKELY( errno ) ) FD_LOG_ERR(( "readdir(`%s`) failed (%i-%s)", tile->votor.vote_history_path, errno, fd_io_strerror( errno ) ));
-      if( FD_UNLIKELY( closedir( dir ) ) ) FD_LOG_ERR(( "closedir(`%s`) failed (%i-%s)", tile->votor.vote_history_path, errno, fd_io_strerror( errno ) ));
+      if( FD_UNLIKELY( dir && closedir( dir ) ) ) FD_LOG_ERR(( "closedir(`%s`) failed (%i-%s)", tile->votor.vote_history_path, errno, fd_io_strerror( errno ) ));
       FD_LOG_WARNING(( "vote history file `%s/%s` does not exist, creating it.  This identity is assumed to have never voted.", tile->votor.vote_history_path, bin ));
     }
     ctx->vote_history_slot         = read_vote_history( ctx, tile->votor.vote_history_path, bin );
@@ -2592,6 +3067,7 @@ unprivileged_init( fd_topo_t const *      topo,
     }
     else if( FD_LIKELY( !strcmp( link->name, "replay_slot"  ) ) ) ctx->in_kind[ i ] = IN_KIND_REPLAY;
     else if( FD_LIKELY( !strcmp( link->name, "sign_votor"   ) ) ) ctx->in_kind[ i ] = IN_KIND_SIGN;
+    else if( FD_LIKELY( !strcmp( link->name, "failov_votor" ) ) ) ctx->in_kind[ i ] = IN_KIND_FAILOV;
     else FD_LOG_ERR(( "votor tile has unexpected input link %lu %s", i, link->name ));
 
     if( FD_LIKELY( link->mtu ) ) ctx->in[ i ].mem = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
@@ -2612,6 +3088,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->net_out_chunk0 = fd_dcache_compact_chunk0( ctx->net_out_mem, net_out->dcache );
   ctx->net_out_wmark  = fd_dcache_compact_wmark ( ctx->net_out_mem, net_out->dcache, net_out->mtu );
   ctx->net_out_chunk  = ctx->net_out_chunk0;
+
+  failover_init( ctx, topo, tile );
 
   ulong sign_in_idx  = fd_topo_find_tile_in_link ( topo, tile, "sign_votor", tile->kind_id );
   ulong sign_out_idx = fd_topo_find_tile_out_link( topo, tile, "votor_sign", tile->kind_id );
@@ -2644,7 +3122,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( ctx->auth_vtr_keyswitch );
   ctx->id_keyswitch = fd_keyswitch_join( fd_topo_obj_laddr( topo, tile->id_keyswitch_obj_id ) );
   FD_TEST( ctx->id_keyswitch );
-  ctx->halt_signing      = 0;
+  ctx->keyswitch_state   = FD_KEYSWITCH_STATE_UNLOCKED;
   ctx->replay_in_seq     = 0UL;
 
   fd_aio_t * quic_tx_aio = fd_aio_join( fd_aio_new( ctx->quic_tx_aio, ctx, quic_aio_tx ) );
@@ -2699,6 +3177,11 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->quic_server->cb.datagram_rx = quic_server_datagram_rx;
 
   FD_TEST( fd_quic_init( ctx->quic_server ) );
+
+  fd_histf_join( fd_metrics_histf_new_ns( ctx->quic_client->metrics.service_duration, FD_MHIST_EDGES_NS( VOTOR, CLIENT_SERVICE_DURATION_NANOS ) ) );
+  fd_histf_join( fd_metrics_histf_new_ns( ctx->quic_client->metrics.receive_duration, FD_MHIST_EDGES_NS( VOTOR, CLIENT_PKT_RX_DURATION_NANOS  ) ) );
+  fd_histf_join( fd_metrics_histf_new_ns( ctx->quic_server->metrics.service_duration, FD_MHIST_EDGES_NS( VOTOR, SERVER_SERVICE_DURATION_NANOS ) ) );
+  fd_histf_join( fd_metrics_histf_new_ns( ctx->quic_server->metrics.receive_duration, FD_MHIST_EDGES_NS( VOTOR, SERVER_PKT_RX_DURATION_NANOS  ) ) );
 }
 
 static ulong

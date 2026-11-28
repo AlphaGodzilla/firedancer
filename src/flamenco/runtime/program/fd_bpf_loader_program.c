@@ -409,6 +409,12 @@ common_close_account( fd_pubkey_t *         authority_address,
     return err;
   }
 
+  /* https://github.com/anza-xyz/agave/blob/v4.4.0-beta.0/programs/bpf_loader/src/lib.rs#L1043 */
+  err = fd_borrowed_account_set_data_length( &close_account, SIZE_OF_UNINITIALIZED );
+  if( FD_UNLIKELY( err ) ) {
+    return err;
+  }
+
   state->discriminant = FD_BPF_STATE_UNINITIALIZED;
   err = fd_bpf_loader_v3_program_set_state( &close_account, state );
   if( FD_UNLIKELY( err!=FD_EXECUTOR_INSTR_SUCCESS ) ) {
@@ -2009,13 +2015,8 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
       if( FD_UNLIKELY( err!=FD_EXECUTOR_INSTR_SUCCESS ) ) {
         return err;
       }
-      /* Close account set data length */
-      err = fd_borrowed_account_set_data_length( &close_account, SIZE_OF_UNINITIALIZED );
-      if( FD_UNLIKELY( err ) ) {
-        return err;
-      }
 
-      /* https://github.com/anza-xyz/agave/blob/574bae8fefc0ed256b55340b9d87b7689bcdf222/programs/bpf_loader/src/lib.rs#L1049-L1056 */
+      /* https://github.com/anza-xyz/agave/blob/v4.4.0-beta.0/programs/bpf_loader/src/lib.rs#L719-L728 */
       if( close_account_state->discriminant==FD_BPF_STATE_UNINITIALIZED ) {
 
         /* https://github.com/anza-xyz/agave/blob/v2.1.4/programs/bpf_loader/src/lib.rs#L1050-L1051 */
@@ -2027,6 +2028,10 @@ process_loader_upgradeable_instruction( fd_exec_instr_ctx_t * instr_ctx ) {
           return err;
         }
         err = fd_borrowed_account_set_lamports( &close_account, 0UL );
+        if( FD_UNLIKELY( err ) ) {
+          return err;
+        }
+        err = fd_borrowed_account_set_data_length( &close_account, SIZE_OF_UNINITIALIZED );
         if( FD_UNLIKELY( err ) ) {
           return err;
         }
@@ -2221,8 +2226,8 @@ fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
      of the loaded program cache. It checks to see if an account is able to be
      executed. It is possible for a program to be in the DelayVisibility state or
      Closed state but it won't be reflected in the Firedancer cache. Program
-     accounts that are in this state should exit with an invalid account data
-     error. For programs that are recently deployed or upgraded, they should not
+     accounts that are in this state should exit with an unsupported program
+     id error. For programs that are recently deployed or upgraded, they should not
      be allowed to be executed for the remainder of the slot. For closed
      accounts, they're uninitialized and shouldn't be executed as well.
 
@@ -2243,9 +2248,7 @@ fd_bpf_loader_program_execute( fd_exec_instr_ctx_t * ctx ) {
      program_data.slot cannot reflect a current-slot deploy/upgrade/extend/close,
      so the DelayVisibility gate below is provenance-aware: current-fork copies keep
      the slot comparison, parent-fork copies gate on the accdb pd_write probe
-     result instead.
-
-     Every error that comes out of this block is mapped to an InvalidAccountData instruction error in Agave. */
+     result instead. */
 
   uchar is_deprecated = !memcmp( program_account.acc->owner, &fd_solana_bpf_loader_deprecated_program_id, sizeof(fd_pubkey_t) );
 

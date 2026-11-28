@@ -9,6 +9,7 @@
 #include "../metrics/fd_metrics_sample.h"
 #include "../net/fd_net_tile.h"
 #include "../../discof/genesis/fd_genesi_tile.h"
+#include "../repair/fd_repair_serde.h"
 #include "generated/fd_event_gen.h"
 #include "../keyguard/fd_keyload.h"
 #include "../keyguard/fd_keyswitch.h"
@@ -120,6 +121,7 @@ struct fd_event_tile {
   ulong chunk;
 
   ushort shred_source_port;
+  int    shred_skip; /* repair ping or metadata response, not a shred */
   ulong shred_buf_sz;
   uchar shred_buf[ FD_NET_MTU ];
 
@@ -153,8 +155,8 @@ struct fd_event_tile {
   double ns_per_tick;
 
   ulong in_cnt;
-  int in_kind[ 64UL ];
-  fd_event_tile_in_t in[ 64UL ];
+  int in_kind[ FD_TOPO_MAX_TILE_IN_LINKS ];
+  fd_event_tile_in_t in[ FD_TOPO_MAX_TILE_IN_LINKS ];
 };
 
 typedef struct fd_event_tile fd_event_tile_t;
@@ -269,13 +271,12 @@ metrics_sample_sweep( fd_event_tile_t * ctx,
 
   for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
     fd_metrics_sample_schema_t const * schema = ctx->sample_schema[ i ];
-    if( FD_UNLIKELY( !schema ) ) continue;
 
     fd_topo_tile_t const * tile = &topo->tiles[ i ];
     ulong state = FD_VOLATILE_CONST( fd_metrics_tile( tile->metrics )[ MIDX( GAUGE, TILE, STATE ) ] );
     FD_COMPILER_MFENCE();
     if( FD_UNLIKELY( ctx->tile_shutdown_rendered[ i ] ) ) continue;
-    metrics_sample_push( ctx, schema, tile, ULONG_MAX, NULL, fd_metrics_tile( tile->metrics ), reason, slot, snapct_state, caught_up, now );
+    if( FD_LIKELY( schema ) ) metrics_sample_push( ctx, schema, tile, ULONG_MAX, NULL, fd_metrics_tile( tile->metrics ), reason, slot, snapct_state, caught_up, now );
 
     ulong polled_in_idx = 0UL;
     for( ulong k=0UL; k<tile->in_cnt; k++ ) {
@@ -344,6 +345,9 @@ during_frag( fd_event_tile_t * ctx,
       ulong hdr_sz = fd_disco_netmux_sig_hdr_sz( sig );
       FD_TEST( hdr_sz <= sz ); /* Should be ensured by the net tile */
       fd_udp_hdr_t const * udp_hdr = (fd_udp_hdr_t const *)( dcache_entry + hdr_sz - sizeof(fd_udp_hdr_t) );
+      ulong dgram_sz = fd_ulong_min( fd_ulong_sat_sub( fd_ushort_bswap( udp_hdr->net_len ), sizeof(fd_udp_hdr_t) ), sz-hdr_sz );
+      ctx->shred_skip = fd_disco_netmux_sig_proto( sig )==DST_PROTO_REPAIR && dgram_sz<=FD_REPAIR_RES_DE_MAX;
+      if( FD_UNLIKELY( ctx->shred_skip ) ) break;
       ctx->shred_source_port = fd_ushort_bswap( udp_hdr->net_sport );
       // TODO: SHOULD BE RELIABLE. MAKE XDP TILE RELIABLE FIRST.
       fd_memcpy( ctx->shred_buf, dcache_entry+hdr_sz, sz-hdr_sz );
@@ -384,6 +388,7 @@ after_frag( fd_event_tile_t *   ctx,
 
   switch( ctx->in_kind[ in_idx ] ) {
     case IN_KIND_SHRED: {
+      if( FD_UNLIKELY( ctx->shred_skip ) ) break;
       FD_TEST( ctx->shred_buf_sz<=FD_NET_MTU );
       /* TODO: Currently no way to find a tight bound for the buffer
          size here, but 4096 is guaranteed to fit since sz<=FD_NET_MTU.
@@ -582,7 +587,7 @@ link_is_event_report( fd_topo_t const * topo,
   for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
     if( FD_UNLIKELY( topo->tiles[ i ].event_link_id==link_id ) ) return 1;
   }
-  return 0;
+  return !strcmp( topo->links[ link_id ].name, "replay_diff" );
 }
 
 static void
@@ -649,7 +654,8 @@ unprivileged_init( fd_topo_t const *      topo,
                                                            ctx->machine_id,
                                                            GRPC_BUF_MAX,
                                                            ctx->use_tls,
-                                                           ctx->ca_store ) );
+                                                           ctx->ca_store,
+                                                           tile->event.tx_rate_mbps ) );
   FD_TEST( ctx->client );
   ctx->next_poll_deadline = 0L;
 
@@ -670,7 +676,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
     int skip = 0;
     for( char const * const * t=fd_metrics_sample_skip; *t; t++ ) skip |= !strcmp( *t, topo->tiles[ i ].name );
-    if( FD_UNLIKELY( !skip ) ) FD_LOG_WARNING(( "tile %s has no metrics schema, no telemetry reported", topo->tiles[ i ].name ));
+    if( FD_UNLIKELY( !skip ) ) FD_LOG_WARNING(( "tile %s has no metrics schema, only its in-links are reported", topo->tiles[ i ].name ));
   }
 
   ctx->idle_cnt = 0UL;

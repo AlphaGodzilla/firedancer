@@ -10,6 +10,8 @@
 #include "../../flamenco/runtime/fd_runtime_const.h"
 #include "../../flamenco/runtime/fd_system_ids_pp.h"
 #include "../../flamenco/runtime/fd_bank.h"
+#include "../../flamenco/runtime/fd_system_ids.h"
+#include "../../flamenco/runtime/sysvar/fd_sysvar_slot_hashes.h"
 #include "../../tango/fseq/fd_fseq.h"
 #include "../../util/pod/fd_pod_format.h"
 #include "../../util/fd_hash32.h"
@@ -201,6 +203,10 @@ typedef struct {
      bytes synchronously inside fd_alut_interp_next. */
   uchar alut_owner[ 32UL ];
   uchar alut_data[ FD_RUNTIME_ACC_SZ_MAX ];
+
+  /* SlotHashes sysvar of bank, refreshed when bank changes */
+  ulong slot_hashes_sz;
+  uchar slot_hashes_data[ FD_SYSVAR_SLOT_HASHES_BINCODE_SZ ] __attribute__((aligned(8)));
 } fd_resolv_ctx_t;
 
 FD_FN_CONST static inline ulong
@@ -293,6 +299,15 @@ peek_alut( fd_resolv_ctx_t *  ctx,
   fd_txn_acct_addr_lut_t const * addr_lut = &fd_txn_get_address_tables_const( txn )[ alut_idx ];
   fd_pubkey_t addr_lut_acc = FD_LOAD( fd_pubkey_t, txn_payload+addr_lut->addr_off );
 
+  /* Valid ALUTs cannot be bigger than FD_LOOKUP_TABLE_SZ_MAX.
+
+     An account with wrong owner will return this error instead of
+     FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_OWNER.
+     This is not consensus relevant. */
+  if( FD_UNLIKELY( fd_accdb_data_len( ctx->accdb, ctx->bank->accdb_fork_id, addr_lut_acc.uc )>FD_LOOKUP_TABLE_SZ_MAX ) ) {
+    return FD_RUNTIME_TXN_ERR_INVALID_ADDRESS_LOOKUP_TABLE_DATA;
+  }
+
   /* https://github.com/anza-xyz/agave/blob/368ea563c423b0a85cc317891187e15c9a321521/accounts-db/src/accounts.rs#L90-L94
 
      The resolv tile maps accdb read-only and so must use the nocache
@@ -307,6 +322,19 @@ peek_alut( fd_resolv_ctx_t *  ctx,
   return fd_alut_interp_next( interp, &addr_lut_acc, ctx->alut_owner, ctx->alut_data, data_len );
 }
 
+/* refresh_slot_hashes copies the SlotHashes sysvar of ctx->bank. */
+
+static void
+refresh_slot_hashes( fd_resolv_ctx_t * ctx ) {
+  ulong lamports;
+  int   executable;
+  ulong data_len;
+  fd_accdb_read_one_nocache( ctx->accdb, ctx->bank->accdb_fork_id, fd_sysvar_slot_hashes_id.uc,
+                             &lamports, &executable, ctx->alut_owner, ctx->alut_data, &data_len );
+  ctx->slot_hashes_sz = lamports ? fd_ulong_min( data_len, FD_SYSVAR_SLOT_HASHES_BINCODE_SZ ) : 0UL;
+  fd_memcpy( ctx->slot_hashes_data, ctx->alut_data, ctx->slot_hashes_sz );
+}
+
 /* peek_aluts reads address lookup tables from database cache.
    Gracefully recovers from data races and missing accounts. */
 
@@ -318,9 +346,8 @@ peek_aluts( fd_resolv_ctx_t * ctx,
   uchar const *             txn_payload  = fd_txn_m_payload_const( txnm );
   ulong const               alut_cnt     = txn->addr_table_lookup_cnt;
   ulong const               slot         = ctx->bank->f.slot;
-  fd_sysvar_cache_t const * sysvar_cache = &ctx->bank->f.sysvar_cache;
   fd_slot_hashes_t slot_hashes_view[1];
-  if( FD_UNLIKELY( !fd_sysvar_cache_slot_hashes_view( sysvar_cache, slot_hashes_view ) ) ) {
+  if( FD_UNLIKELY( !fd_sysvar_slot_hashes_view( slot_hashes_view, ctx->slot_hashes_data, ctx->slot_hashes_sz ) ) ) {
     ctx->metrics.lut[ FD_METRICS_ENUM_LUT_RESOLVE_RESULT_V_ACCOUNT_NOT_FOUND_IDX ]++;
     return FD_RUNTIME_TXN_ERR_ACCOUNT_NOT_FOUND;
   }
@@ -465,6 +492,7 @@ after_frag( fd_resolv_ctx_t *   ctx,
 
         ctx->bank = fd_banks_bank_query( ctx->banks, msg->bank_idx );
         FD_TEST( ctx->bank );
+        refresh_slot_hashes( ctx );
 
         /* Send slot completed message back to replay, so it can
            decrement the reference count of the previous bank. */

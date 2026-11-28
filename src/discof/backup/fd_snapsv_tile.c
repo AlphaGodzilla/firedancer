@@ -132,10 +132,12 @@ struct snapsv_conn {
   uint disk_inflight:1; /* file read pending completion */
   uint net_inflight:1;  /* tcp send pending completion */
   uint closing:1;       /* close once shovel operations drain? */
+  uint shutdown:1;      /* idle sweep issued a socket shutdown? */
 
   struct {
     ulong req_seq;  /* seq no of this HTTP request */
     uint  len;
+    uint  skip_len;      /* bytes requested by the in-flight CONSUME_FRAG */
     uint  head:1;        /* HEAD request? */
     uint  get_snap:1;    /* GET request for a snapshot? (streaming) */
     uint  incremental:1; /* incremental snap requested? */
@@ -151,7 +153,6 @@ struct snapsv_conn {
 
   struct {
     snap_key_t key;
-    snap_entry_t * slot;
     ulong file_sz; /* snapshot file size */
     ulong req_off0; /* file offset of request */
     ulong req_off1; /* [req_off,req_off1) give the requested file range */
@@ -264,6 +265,7 @@ union snapsv_udata {
 #define UDATA_OP_SHOVEL_NET   ((uchar)6) /* send snapshot data */
 #define UDATA_OP_FUTEX        ((uchar)7) /* wait for tango frag */
 #define UDATA_OP_TIMEOUT      ((uchar)8) /* linked socket op timeout */
+#define UDATA_OP_SHUTDOWN     ((uchar)9) /* idle sweep socket shutdown */
   };
 };
 
@@ -336,6 +338,11 @@ snapsv_listen( fd_ip6_addr_t const * listen_addr,
   optval = 1;
   if( FD_UNLIKELY( -1==setsockopt( sock_fd, SOL_SOCKET, SO_REUSEPORT, &optval, sizeof(int) ) ) ) {
     FD_LOG_ERR(( "setsockopt(SOL_SOCKET,SO_REUSEPORT) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
+  }
+  /* TCP urgent meaningless for snapshot protocol */
+  optval = 1;
+  if( FD_UNLIKELY( -1==setsockopt( sock_fd, SOL_SOCKET, SO_OOBINLINE, &optval, sizeof(int) ) ) ) {
+    FD_LOG_ERR(( "setsockopt(SOL_SOCKET,SO_OOBINLINE) failed (%i-%s)", errno, fd_io_strerror( errno ) ));
   }
 
   union {
@@ -415,7 +422,7 @@ privileged_init( fd_topo_t const *      topo,
   ctx->ring_shmem = ring_mem;
   fd_io_uring_params_t params[1];
   fd_io_uring_params_init( params, (uint)sq_depth );
-  params->flags |= FD_IORING_SETUP_COOP_TASKRUN | FD_IORING_SETUP_DEFER_TASKRUN;
+  params->flags |= FD_IORING_SETUP_COOP_TASKRUN;
 
   if( FD_UNLIKELY( !fd_io_uring_init_shmem( ctx->ring, params, ctx->ring_shmem, sq_depth, cq_depth ) ) ) {
     FD_LOG_ERR(( "fd_io_uring_init_shmem failed (%i-%s)", errno, fd_io_strerror( errno ) ));
@@ -455,6 +462,7 @@ privileged_init( fd_topo_t const *      topo,
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_READ_FIXED   },
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_FUTEX_WAIT   },
     { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_LINK_TIMEOUT },
+    { .opcode = FD_IORING_RESTRICTION_SQE_OP, .sqe_op = FD_IORING_OP_SHUTDOWN     },
     { .opcode      = FD_IORING_RESTRICTION_REGISTER_OP, /* deregister files */
       .register_op = FD_IORING_REGISTER_FILES_UPDATE },
     { .opcode    = FD_IORING_RESTRICTION_SQE_FLAGS_ALLOWED,
@@ -589,8 +597,9 @@ static void
 iobuf_alloc( fd_snapsv_t * ctx,
              uint *        slot ) {
   if( FD_LIKELY( *slot!=UINT_MAX ) ) return;
-  /* Every conn holds at most one buffer and the pool has two per conn,
-     so a conn that needs one always finds one. */
+  /* Every conn holds at most two buffers (iobuf and rdbuf).  This
+     slot is empty, so this conn holds at most one; a pool sized for
+     two buffers per conn therefore has a free buffer for this slot. */
   FD_CHECK_CRIT( ctx->iobuf_free_cnt, "iobuf pool exhausted" );
   *slot = ctx->iobuf_free[ --ctx->iobuf_free_cnt ];
 }
@@ -973,6 +982,7 @@ handle_accept( fd_snapsv_t * ctx,
   }
 
   conn->active_ts = now;
+  conn->state = CONN_STATE_REQ_PEEK;
 
   prep_peek( ctx, conn_idx );
   if( FD_LIKELY( ctx->conn_cnt<ctx->conn_max ) ) {
@@ -985,16 +995,12 @@ handle_accept( fd_snapsv_t * ctx,
    after_credit returns. */
 
 static snap_entry_t *
-conn_snap_entry( snapsv_conn_t * conn ) {
-  snap_entry_t * slot = conn->snap.slot;
-  FD_CHECK_ERR( slot, "snapshot slot is NULL" );
-  if( FD_UNLIKELY( ( slot->key.base_slot != conn->snap.key.base_slot ) |
-                   ( slot->key.slot      != conn->snap.key.slot      ) |
-                   ( slot->sz            != conn->snap.file_sz       ) ) ) {
-    /* snapshot was deleted, or the slot now holds a different snapshot */
-    return NULL;
-  }
-  return slot;
+conn_snap_entry( fd_snapsv_t *   ctx,
+                 snapsv_conn_t * conn ) {
+  FD_CHECK_ERR( conn->snap.key.slot!=ULONG_MAX, "no snapshot selected" );
+  snap_entry_t * entry = snap_map_update( ctx->snap_map, &conn->snap.key );
+  if( FD_UNLIKELY( !entry || entry->sz!=conn->snap.file_sz ) ) return NULL;
+  return entry;
 }
 
 static int
@@ -1071,7 +1077,7 @@ shovel( fd_snapsv_t *       ctx,
   if( conn->rdbuf_idx==UINT_MAX &&
       !conn->disk_inflight      &&
       conn->snap.req_cur < conn->snap.req_off1 ) {
-    snap_entry_t const * snap = conn_snap_entry( conn );
+    snap_entry_t const * snap = conn_snap_entry( ctx, conn );
     if( FD_UNLIKELY( !snap ) ) {
       conn->res.close_kind = FD_SNAPSV_CLOSE_ABORT;
       conn->closing        = 1U;
@@ -1127,7 +1133,7 @@ shovel_comp_disk( fd_snapsv_t *       ctx,
   conn->disk_inflight = 0U;
 
   /* snapshot file recycled between submission and completion? */
-  if( FD_UNLIKELY( !conn_snap_entry( conn ) ) ) {
+  if( FD_UNLIKELY( !conn_snap_entry( ctx, conn ) ) ) {
     conn->res.close_kind = FD_SNAPSV_CLOSE_ABORT;
     conn->closing        = 1U;
     shovel( ctx, stem, conn_idx, now );
@@ -1260,7 +1266,7 @@ serve_http_err( fd_snapsv_t * ctx,
   FD_CHECK_ERR( conn->state==CONN_STATE_RES_WRITE_ERR, "state confusion" );
   iobuf_alloc( ctx, &conn->iobuf_idx );
   uchar * iobuf = conn_iobuf( ctx, conn );
-  snap_entry_t const * snap = conn->snap.slot ? conn_snap_entry( conn ) : NULL;
+  snap_entry_t const * snap = conn->snap.key.slot!=ULONG_MAX ? conn_snap_entry( ctx, conn ) : NULL;
   conn->res.sent = 0;
   conn->res.len  = (uint)build_err_hdr(
       (char *)iobuf,
@@ -1322,7 +1328,7 @@ serve_snap_res_hdr( fd_snapsv_t *       ctx,
   snapsv_conn_t * conn = &ctx->conn0[ conn_idx ];
   FD_CHECK_ERR( conn->state==CONN_STATE_RES_WRITE_HDR, "state confusion" );
 
-  snap_entry_t * snap = conn_snap_entry( conn );
+  snap_entry_t * snap = conn_snap_entry( ctx, conn );
   if( FD_UNLIKELY( !snap ) ) {
     /* rare edge case: snap was deleted by the snapmk tile just after
        the user requested it.  Don't bother returning an error, just
@@ -1361,12 +1367,15 @@ newest_snap( fd_snapsv_t * ctx,
   }
   snap_entry_t * entry = incremental ? ctx->newest_incr : ctx->newest_full;
   if( FD_UNLIKELY( !entry ) ) {
-    snap_entry_t * entry0   = snap_map_ele0( ctx->snap_map );
-    ulong          ele_max  = snap_map_ele_max( ctx->snap_map );
+    snap_entry_t * full = incremental ? newest_snap( ctx, 0 ) : NULL;
+    if( FD_UNLIKELY( incremental && !full ) ) return NULL;
+    ulong          base_slot = full ? full->key.slot : ULONG_MAX;
+    snap_entry_t * entry0    = snap_map_ele0( ctx->snap_map );
+    ulong          ele_max   = snap_map_ele_max( ctx->snap_map );
     for( ulong i=0UL; i<ele_max; i++ ) {
       snap_entry_t * e = &entry0[ i ];
       if( snap_map_ele_is_free( e ) ) continue;
-      if( (e->key.base_slot!=ULONG_MAX)!=!!incremental ) continue;
+      if( e->key.base_slot!=base_slot ) continue;
       if( entry && e->key.slot<=entry->key.slot ) continue;
       entry = e;
     }
@@ -1476,7 +1485,7 @@ handle_write_hdr_comp( fd_snapsv_t *       ctx,
     conn_req_done( ctx, stem, conn_idx, now );
     return;
   case CONN_STATE_RES_WRITE_HDR:
-    if( conn->req.head || !conn->snap.slot ) {
+    if( conn->req.head || conn->snap.key.slot==ULONG_MAX ) {
       conn_req_done( ctx, stem, conn_idx, now );
       return;
     }
@@ -1640,7 +1649,8 @@ handle_peek( fd_snapsv_t *       ctx,
     }
     /* avoid copying the same data again */
     prep_consume( ctx, conn_idx, peek_len, UDATA_OP_CONSUME_FRAG );
-    conn->state = CONN_STATE_REQ_SKIP;
+    conn->state        = CONN_STATE_REQ_SKIP;
+    conn->req.skip_len = peek_len;
     return;
   }
 
@@ -1728,7 +1738,6 @@ handle_peek( fd_snapsv_t *       ctx,
 
   conn->snap.range    = 0U;
   conn->snap.key      = (snap_key_t){ ULONG_MAX, ULONG_MAX };
-  conn->snap.slot     = NULL;
   conn->snap.req_off0 = 0UL;
   conn->snap.req_off1 = 0UL;
 
@@ -1766,7 +1775,6 @@ handle_peek( fd_snapsv_t *       ctx,
     if( FD_UNLIKELY( entry->is_zstd!=query_is_zstd ) ) goto not_found;
     conn->state           = CONN_STATE_RES_WRITE_HDR;
     conn->snap.key        = query;
-    conn->snap.slot       = entry;
     conn->snap.file_sz    = entry->sz;
     conn->snap.range      = 0U;
     conn->snap.req_off0   = 0UL;
@@ -1809,10 +1817,15 @@ handle_consume_frag_comp( fd_snapsv_t *       ctx,
     conn_close( ctx, stem, conn_idx, now );
     return;
   }
-  uint consume_len = (uint)res;
   snapsv_conn_t * conn = &ctx->conn0[ conn_idx ];
   FD_CHECK_ERR( conn->state==CONN_STATE_REQ_SKIP, "conn state confusion" );
-  conn->req.len += consume_len;
+  if( FD_UNLIKELY( (uint)res!=conn->req.skip_len ) ) {
+    FD_LOG_DEBUG(( "conn %u: consumed %i bytes, requested %u", conn_idx, res, conn->req.skip_len ));
+    conn_close( ctx, stem, conn_idx, now );
+    return;
+  }
+  conn->req.len += conn->req.skip_len;
+  conn->state = CONN_STATE_REQ_PEEK;
   prep_peek( ctx, conn_idx );
 }
 
@@ -1926,10 +1939,49 @@ handle_cqe( fd_snapsv_t *             ctx,
     futex_comp( ctx, conn_idx, cqe->res );
     break;
   case UDATA_OP_TIMEOUT:
+  case UDATA_OP_SHUTDOWN:
     break;
   default:
     FD_LOG_CRIT(( "io_uring completion has invalid user_data 0x%016lx", (ulong)cqe->user_data ));
   }
+}
+
+/* prep_shutdown enqueues a shutdown of a conn's socket, which fails
+   any pending request receive op. */
+
+static void
+prep_shutdown( fd_snapsv_t * ctx,
+               uint          conn_idx ) {
+  fd_io_uring_t * ring = ctx->ring;
+  fd_io_uring_sqe_t * sqe = fd_io_uring_get_sqe( ring->sq );
+  FD_CHECK_ERR( sqe, "io_uring submission queue full" );
+  *sqe = (fd_io_uring_sqe_t) {
+    .opcode = FD_IORING_OP_SHUTDOWN,
+    .flags  = FD_IOSQE_FIXED_FILE,
+    .fd     = (int)( ctx->conn0_fd_idx + conn_idx ),
+    .len    = SHUT_RDWR
+  };
+  snapsv_udata_t udata = { .op = UDATA_OP_SHUTDOWN, .conn_idx = conn_idx };
+  sqe->user_data = udata.user_data;
+  ctx->conn0[ conn_idx ].shutdown = 1;
+}
+
+/* idle_sweep shuts down conns that are waiting for a request past the
+   idle deadline.  The linked timeout on the request peek is not enough
+   on its own: the kernel can lose a timeout firing while it retries the
+   receive op. */
+
+static void
+idle_sweep( fd_snapsv_t * ctx,
+            uint          conn_idx,
+            long          now ) {
+  snapsv_conn_t * conn = &ctx->conn0[ conn_idx ];
+  if( conn->shutdown ) return;
+  if( conn->state!=CONN_STATE_REQ_PEEK &&
+      conn->state!=CONN_STATE_REQ_SKIP &&
+      conn->state!=CONN_STATE_REQ_DONE ) return;
+  if( now - conn->active_ts < ctx->idle_timeout_nanos ) return;
+  prep_shutdown( ctx, conn_idx );
 }
 
 /* stem_in_update grants flow control credits to an upstream producer. */
@@ -1964,6 +2016,7 @@ after_credit_pre( fd_snapsv_t *       ctx,
       if( conn->req.get_snap ) {
         event_snap( ctx, stem, i, now, 0, 0 );
       }
+      idle_sweep( ctx, i, now );
     }
     ctx->out.next_heartbeat += FD_SNAPSV_SYNC_PERIOD;
     if( FD_UNLIKELY( ctx->out.next_heartbeat < now ) ) {
@@ -2042,9 +2095,8 @@ after_credit( fd_snapsv_t *       ctx,
   if( waiting ) *charge_busy = 0; /* do not count sleep time as busy */
 }
 
-/* snap_open opens the given snapshot by pool index.  Silently ignores
-   ENOENT (rare race condition where the snapshot is immediately
-   deleted after being created.) */
+/* snap_open registers metadata from snapmk for the given pre-opened
+   snapshot pool file. */
 
 static void
 snap_open( fd_snapsv_t * ctx,
@@ -2071,12 +2123,12 @@ snap_open( fd_snapsv_t * ctx,
   entry->fd     = FD_SNAP_RO_FD( pool_idx );
   entry->locked = 0;
   entry->is_zstd = !!is_zstd;
+  ctx->newest_incr = NULL;
   if( base_slot==ULONG_MAX ) {
     ctx->snap_cnt_full++;
     ctx->newest_full = NULL;
   } else {
     ctx->snap_cnt_incr++;
-    ctx->newest_incr = NULL;
   }
 }
 

@@ -11,20 +11,22 @@
 
 #include <stdlib.h> // ARM64: aligned_alloc(3)
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#define TEST_BANK_CACHE_CNT (8UL)
 
 #define TEST_BANK_STAKE_LAMPORTS (123456789UL)
 #define TEST_BANK_STAKE_ACC_DLEN (197U)
 
+/* These tests have no accounts database, hence no StakeHistory */
+
 static fd_stake_delegations_t *
 test_bank_stake_delegations_frontier_mark( fd_bank_t * bank ) {
-  fd_stake_history_t   stake_history_[1];
-  fd_stake_history_t * stake_history = fd_sysvar_cache_stake_history_view( &bank->f.sysvar_cache, stake_history_ );
-
   fd_stake_delegations_t * stake_delegations = fd_bank_stake_delegations_modify( bank );
   fd_stake_delegations_view_begin( stake_delegations,
                                    bank->f.epoch,
-                                   stake_history,
+                                   NULL,
                                    &bank->f.warmup_cooldown_rate_epoch,
                                    FD_FEATURE_ACTIVE_BANK( bank, upgrade_bpf_stake_program_to_v5_1 ),
                                    bank->stake_delegations_fork_id );
@@ -33,11 +35,8 @@ test_bank_stake_delegations_frontier_mark( fd_bank_t * bank ) {
 
 static void
 test_bank_stake_delegations_frontier_unmark( fd_bank_t * bank ) {
-  fd_stake_history_t   stake_history_[1];
-  fd_stake_history_t * stake_history = fd_sysvar_cache_stake_history_view( &bank->f.sysvar_cache, stake_history_ );
-
   fd_stake_delegations_view_end( fd_bank_stake_delegations_modify( bank ),
-                                 stake_history,
+                                 NULL,
                                  &bank->f.warmup_cooldown_rate_epoch,
                                  FD_FEATURE_ACTIVE_BANK( bank, upgrade_bpf_stake_program_to_v5_1 ) );
 }
@@ -50,7 +49,7 @@ test_bank_assert_stake_metadata( fd_stake_delegation_t const * stake_delegation 
 
 static void
 test_bank_advancing( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, 4UL, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
   /* Create the following fork tree with refcnts:
 
          P(0)
@@ -249,7 +248,7 @@ test_bank_advancing( void * mem ) {
   FD_TEST( result == 1 );
   FD_TEST( advanceable_bank_idx == bank_idx_A ); /* Should be able to publish up to A */
 
-  fd_banks_advance_root( banks, bank_idx_A );
+  fd_banks_advance_root( banks, bank_idx_A, NULL );
   fd_bank_t * new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root == bank_A );
@@ -259,7 +258,7 @@ test_bank_advancing( void * mem ) {
   FD_TEST( result == 1 );
   FD_TEST( advanceable_bank_idx == bank_idx_B ); /* Should be able to publish up to B */
 
-  fd_banks_advance_root( banks, bank_idx_B );
+  fd_banks_advance_root( banks, bank_idx_B, NULL );
   new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root == bank_B );
@@ -270,7 +269,7 @@ test_bank_advancing( void * mem ) {
   FD_TEST( advanceable_bank_idx == bank_idx_M ); /* Should be able to publish up to M */
 
   /* Actually publish up to M. */
-  fd_banks_advance_root( banks, bank_idx_M );
+  fd_banks_advance_root( banks, bank_idx_M, NULL );
   new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root == bank_M );
@@ -319,7 +318,7 @@ test_bank_advancing( void * mem ) {
   FD_TEST( advanceable_bank_idx == bank_idx_T ); /* Should be able to publish up to T */
 
   /* Actually publish up to T. */
-  fd_banks_advance_root( banks, bank_idx_T );
+  fd_banks_advance_root( banks, bank_idx_T, NULL );
   new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root == bank_T );
@@ -334,7 +333,7 @@ test_bank_advancing( void * mem ) {
 
 static void
 test_bank_dead_eviction( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, 4UL, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
   fd_bank_t * bank_data_pool = fd_type_pun( (uchar *)banks + banks->pool_offset );
 
   fd_bank_t * bank_P = fd_banks_init_bank( banks );
@@ -493,7 +492,7 @@ test_bank_dead_eviction( void * mem ) {
   FD_TEST( fd_banks_pool_used( bank_data_pool )==7UL );
   fd_banks_mark_bank_dead( banks, bank_Z->idx, NULL, NULL );
 
-  fd_banks_advance_root( banks, bank_C->idx );
+  fd_banks_advance_root( banks, bank_C->idx, NULL );
   FD_TEST( fd_banks_pool_used( bank_data_pool )==3UL );
   FD_TEST( fd_banks_bank_query( banks, bank_C->idx ) );
   FD_TEST( fd_banks_bank_query( banks, bank_G->idx ) );
@@ -525,7 +524,7 @@ test_bank_dead_eviction( void * mem ) {
   /* Case: dead bank is the left-most child of the parent. */
   bank_D = fd_banks_new_bank( banks, bank_C->idx, 0L, 0 );
 
-  fd_banks_advance_root( banks, bank_G->idx );
+  fd_banks_advance_root( banks, bank_G->idx, NULL );
 
   bank_W = fd_banks_new_bank( banks, bank_G->idx, 0L, 0 );
   bank_I = fd_banks_new_bank( banks, bank_G->idx, 0L, 0 );
@@ -535,7 +534,7 @@ test_bank_dead_eviction( void * mem ) {
 
 static void
 test_bank_dead_child_before_parent( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, 4UL, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
   fd_bank_t * bank_data_pool = fd_type_pun( (uchar *)banks + banks->pool_offset );
 
   fd_bank_t * bank_R = fd_banks_init_bank( banks );
@@ -579,7 +578,7 @@ test_bank_dead_child_before_parent( void * mem ) {
 
 static void
 test_bank_dead_advance_root( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, 4UL, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
   fd_bank_t * bank_data_pool = fd_type_pun( (uchar *)banks + banks->pool_offset );
 
   fd_bank_t * bank_R = fd_banks_init_bank( banks );
@@ -599,7 +598,7 @@ test_bank_dead_advance_root( void * mem ) {
      first. */
   fd_banks_mark_bank_dead( banks, bank_B_idx, NULL, NULL );
   fd_banks_mark_bank_dead( banks, bank_X_idx, NULL, NULL );
-  fd_banks_advance_root( banks, bank_A->idx );
+  fd_banks_advance_root( banks, bank_A->idx, NULL );
   FD_TEST( fd_banks_pool_used( bank_data_pool )==3UL );
 
   fd_banks_prune_cancel_info_t cancel[ 1 ];
@@ -613,7 +612,7 @@ test_bank_dead_advance_root( void * mem ) {
 
 static void
 test_bank_dead_remark( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, 4UL, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
   fd_bank_t * bank_data_pool = fd_type_pun( (uchar *)banks + banks->pool_offset );
 
   fd_bank_t * bank_R = fd_banks_init_bank( banks );
@@ -644,7 +643,7 @@ test_bank_dead_remark( void * mem ) {
 
 static void
 test_bank_evictable( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, 8UL, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
   banks->evict_rr_idx = 0UL; /* This test verifies a specific RR order. */
 
   /*     A
@@ -768,7 +767,7 @@ test_bank_evictable( void * mem ) {
 
 static void
 test_bank_evictable_protected( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 4UL, 4UL, 8UL, 128UL, 8UL, 0, 8889UL ) );
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 4UL, TEST_BANK_CACHE_CNT, 8UL, 128UL, 8UL, 0, 8889UL ) );
   FD_TEST( banks );
 
   fd_bank_t * root = fd_banks_init_bank( banks );
@@ -808,16 +807,15 @@ test_bank_evictable_protected( void * mem ) {
 static void
 test_bank_stake_delegations_dynamic_sizing( void * mem ) {
   ulong const max_total_banks       = 16UL;
-  ulong const max_fork_width        = 4UL;
   ulong const max_vote_accounts     = 2048UL;
   ulong const max_stake_small       = 32UL;
   ulong const max_stake_large       = 2048UL;
   ulong const max_disk_records      = 32768UL;
   ulong const stake_footprint_small = fd_stake_delegations_footprint( max_stake_small, max_total_banks );
   ulong const stake_footprint_large = fd_stake_delegations_footprint( max_stake_large, max_total_banks );
-  ulong const vote_footprint        = fd_vote_stakes_footprint( max_total_banks, max_fork_width );
+  ulong const vote_footprint        = fd_vote_stakes_footprint( max_total_banks, TEST_BANK_CACHE_CNT );
 
-  fd_banks_t * banks_small = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, max_total_banks, max_fork_width, max_stake_small, max_disk_records, max_vote_accounts, 0, 9991UL ) );
+  fd_banks_t * banks_small = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, max_total_banks, TEST_BANK_CACHE_CNT, max_stake_small, max_disk_records, max_vote_accounts, 0, 9991UL ) );
   FD_TEST( banks_small );
 
   uchar * root_mem_small      = fd_type_pun( (uchar *)banks_small + banks_small->stake_delegations_offset );
@@ -883,7 +881,7 @@ test_bank_stake_delegations_dynamic_sizing( void * mem ) {
   FD_TEST( !test_stake_delegations_contains( root_stake_delegations, &stake_1 ) );
 
   fd_banks_mark_bank_frozen( child_bank );
-  fd_banks_advance_root( banks_small, child_bank_idx );
+  fd_banks_advance_root( banks_small, child_bank_idx, NULL );
   root_stake_delegations = fd_banks_stake_delegations_root_query( banks_small );
   FD_TEST( test_stake_delegations_find_copy( root_stake_delegations, &stake_0, stake_delegation ) );
   FD_TEST( stake_delegation->stake==33UL );
@@ -892,7 +890,7 @@ test_bank_stake_delegations_dynamic_sizing( void * mem ) {
   FD_TEST( stake_delegation->stake==22UL );
   test_bank_assert_stake_metadata( stake_delegation );
 
-  fd_banks_t * banks_large = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, max_total_banks, max_fork_width, max_stake_large, max_disk_records, max_vote_accounts, 0, 9992UL ) );
+  fd_banks_t * banks_large = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, max_total_banks, TEST_BANK_CACHE_CNT, max_stake_large, max_disk_records, max_vote_accounts, 0, 9992UL ) );
   FD_TEST( banks_large );
 
   uchar * root_mem_large      = fd_type_pun( (uchar *)banks_large + banks_large->stake_delegations_offset );
@@ -909,7 +907,7 @@ test_bank_stake_delegations_dynamic_sizing( void * mem ) {
 
 static void
 test_bank_advance_root_preserves_inherited_stake_rewards( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, 4UL, 2048UL, 32768UL, 2048UL, 0, 6666UL ) );
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 6666UL ) );
   FD_TEST( banks );
 
   fd_bank_t * bank_A = fd_banks_init_bank( banks );
@@ -946,7 +944,7 @@ test_bank_advance_root_preserves_inherited_stake_rewards( void * mem ) {
   FD_TEST( bank_B->stake_rewards_fork_id==fork_idx );
   fd_banks_mark_bank_frozen( bank_B );
 
-  fd_banks_advance_root( banks, bank_B->idx );
+  fd_banks_advance_root( banks, bank_B->idx, NULL );
 
   fd_bank_t * new_root = fd_banks_root( banks );
   FD_TEST( new_root==bank_B );
@@ -969,14 +967,14 @@ test_stake_rewards_dynamic_metadata_footprint( void ) {
       2150000UL, FD_BANKS_MAX_BANKS, 2UL );
   FD_TEST( wide>=narrow );
   FD_TEST( wide<(1UL<<30) );
-  FD_TEST( wide-narrow<(1UL<<20) );
+  FD_TEST( wide-narrow<FD_BANKS_MAX_BANKS*64UL );
 }
 
 static void
 test_stake_rewards_metadata_survives_three_fork_thrash( void * mem ) {
   ulong const max_total_banks = 16UL;
   fd_banks_t * banks = fd_banks_join( fd_banks_new(
-      mem, FD_STAKE_DELEGATIONS_FD, max_total_banks, 3UL, 2048UL, 32768UL, 2048UL, 0, 9993UL ) );
+      mem, FD_STAKE_DELEGATIONS_FD, max_total_banks, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 9993UL ) );
   FD_TEST( banks );
   fd_bank_t * bank = fd_banks_init_bank( banks );
   FD_TEST( bank );
@@ -1049,7 +1047,7 @@ test_stake_rewards_wide_fork_ids( void ) {
 
 static void
 test_bank_clear( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, 4UL, 2048UL, 32768UL, 2048UL, 0, 7777UL ) );
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 7777UL ) );
   FD_TEST( banks );
 
   fd_bank_t * root = fd_banks_init_bank( banks );
@@ -1093,7 +1091,7 @@ test_bank_clear( void * mem ) {
   FD_TEST( new_child->f.slot == 201UL );
   fd_banks_mark_bank_frozen( new_child );
 
-  fd_banks_advance_root( banks, new_child_idx );
+  fd_banks_advance_root( banks, new_child_idx, NULL );
   FD_TEST( banks->root_idx == new_child_idx );
 
   fd_banks_clear( banks );
@@ -1103,13 +1101,16 @@ test_bank_clear( void * mem ) {
 
 static void
 test_bank_epoch_credits_singleton( void * mem ) {
-  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 4UL, 2UL, 16UL, 256UL, 4UL, 0, 7777UL ) );
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 4UL, TEST_BANK_CACHE_CNT, 16UL, 256UL, 4UL, 0, 7777UL ) );
   FD_TEST( banks );
 
   fd_bank_t * root = fd_banks_init_bank( banks );
   FD_TEST( root );
-  fd_bank_epoch_credits( root )[0].cnt = 1UL;
-  *fd_bank_epoch_credits_len( root ) = 1UL;
+  fd_epoch_credits_view_t view[1];
+  FD_TEST( fd_epoch_credits_view_init( view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  view->credits[0].cnt = 1U;
+  view->len            = 1UL;
+  fd_epoch_credits_view_fini( view );
 
   fd_bank_t * child_a = fd_banks_new_bank( banks, root->idx, 0L, 0 );
   child_a = fd_banks_clone_from_parent( banks, child_a->idx );
@@ -1119,14 +1120,104 @@ test_bank_epoch_credits_singleton( void * mem ) {
   child_b = fd_banks_clone_from_parent( banks, child_b->idx );
   FD_TEST( child_b );
 
-  fd_bank_epoch_credits( child_a )[0].cnt = 2UL;
-  *fd_bank_epoch_credits_len( child_a ) = 2UL;
+  FD_TEST( fd_epoch_credits_view_init( view, fd_bank_epoch_credits( child_a ), child_a->epoch_credits_fork_id ) );
+  view->credits[0].cnt = 2U;
+  view->len            = 2UL;
+  fd_epoch_credits_view_fini( view );
 
-  FD_TEST( fd_bank_epoch_credits( root )[0].cnt==2UL );
-  FD_TEST( fd_bank_epoch_credits( child_b )[0].cnt==2UL );
-  FD_TEST( fd_bank_epoch_credits( child_a )[0].cnt==2UL );
-  FD_TEST( *fd_bank_epoch_credits_len( root )==2UL );
-  FD_TEST( *fd_bank_epoch_credits_len( child_b )==2UL );
+  fd_bank_t * shared_banks[] = { root, child_a, child_b };
+  for( ulong i=0UL; i<3UL; i++ ) {
+    FD_TEST( fd_epoch_credits_view_init( view, fd_bank_epoch_credits( shared_banks[i] ), shared_banks[i]->epoch_credits_fork_id ) );
+    FD_TEST( view->credits[0].cnt==2U );
+    FD_TEST( view->len==2UL );
+    fd_epoch_credits_view_fini( view );
+  }
+}
+
+/* new_fork must never hand out the init bank's set. */
+
+static void
+test_bank_epoch_credits_init_bank_set( void * mem ) {
+  fd_banks_t * banks = fd_banks_join( fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 4UL, TEST_BANK_CACHE_CNT, 16UL, 256UL, 4UL, 0, 7777UL ) );
+  FD_TEST( banks );
+
+  fd_bank_t * root = fd_banks_init_bank( banks );
+  FD_TEST( root );
+  fd_epoch_credits_store_t * store = fd_bank_epoch_credits( root );
+  ushort fork_id = fd_epoch_credits_store_new_fork( store, USHORT_MAX );
+  FD_TEST( fork_id!=root->epoch_credits_fork_id );
+  fd_epoch_credits_store_release( store, fork_id );
+}
+
+/* Logical epoch-credit capacity follows max_total_banks, and
+   TEST_BANK_CACHE_CNT sets stay in memory.  More live sets spill and
+   reload without evicting a pinned reader. */
+
+static void
+test_bank_epoch_credits_disk_cache( void * mem ) {
+  ulong const max_total_banks = TEST_BANK_CACHE_CNT+1UL;
+  FD_TEST( !ftruncate( FD_EPOCH_CREDITS_FD, 0L ) );
+  fd_banks_t * banks = fd_banks_join(
+      fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, max_total_banks, TEST_BANK_CACHE_CNT, 16UL, 256UL, 4UL, 0, 7778UL ) );
+  FD_TEST( banks );
+
+  fd_bank_t * chain[ TEST_BANK_CACHE_CNT+1UL ];
+  chain[0] = fd_banks_init_bank( banks );
+  FD_TEST( chain[0] );
+
+  for( ulong i=0UL; i<max_total_banks; i++ ) {
+    if( i ) {
+      if( i>1UL ) fd_banks_mark_bank_frozen( chain[i-1UL] );
+      fd_bank_t * child = fd_banks_new_bank( banks, chain[i-1UL]->idx, 0L, 0 );
+      chain[i] = fd_banks_clone_from_parent( banks, child->idx );
+      FD_TEST( chain[i] );
+      chain[i]->epoch_credits_fork_id = fd_epoch_credits_store_new_fork( fd_bank_epoch_credits( chain[i] ), chain[i]->epoch_credits_fork_id );
+    }
+
+    fd_epoch_credits_view_t view[1];
+    FD_TEST( fd_epoch_credits_view_init( view, fd_bank_epoch_credits( chain[i] ), chain[i]->epoch_credits_fork_id ) );
+    view->credits[0].base_credits = 1000UL+i;
+    view->credits[0].cnt          = (uchar)(i+1UL);
+    view->len                     = 1UL;
+    fd_epoch_credits_view_fini( view );
+
+    struct stat spill_stat;
+    FD_TEST( !fstat( FD_EPOCH_CREDITS_FD, &spill_stat ) );
+    if( i<TEST_BANK_CACHE_CNT ) FD_TEST( spill_stat.st_size==0L );
+    else                        FD_TEST( spill_stat.st_size>0L  );
+  }
+
+  fd_epoch_credits_view_t pinned[1];
+  FD_TEST( fd_epoch_credits_view_init( pinned, fd_bank_epoch_credits( chain[0] ), chain[0]->epoch_credits_fork_id ) );
+  FD_TEST( pinned->credits[0].base_credits==1000UL );
+
+  for( ulong i=1UL; i<max_total_banks; i++ ) {
+    fd_epoch_credits_view_t view[1];
+    FD_TEST( fd_epoch_credits_view_init( view, fd_bank_epoch_credits( chain[i] ), chain[i]->epoch_credits_fork_id ) );
+    FD_TEST( view->len==1UL );
+    FD_TEST( view->credits[0].base_credits==1000UL+i );
+    FD_TEST( view->credits[0].cnt==(uchar)(i+1UL) );
+    fd_epoch_credits_view_fini( view );
+  }
+
+  FD_TEST( pinned->credits[0].base_credits==1000UL );
+  fd_epoch_credits_view_fini( pinned );
+
+  /* All logical IDs are occupied.  Replacing a bank's uniquely held set
+     must release that ID before acquiring its replacement. */
+  fd_bank_t * tip = chain[max_total_banks-1UL];
+  tip->epoch_credits_fork_id = fd_epoch_credits_store_new_fork( fd_bank_epoch_credits( tip ), tip->epoch_credits_fork_id );
+  fd_epoch_credits_view_t view[1];
+  FD_TEST( fd_epoch_credits_view_init( view, fd_bank_epoch_credits( tip ), tip->epoch_credits_fork_id ) );
+  FD_TEST( view->len==0UL );
+  fd_epoch_credits_view_fini( view );
+  FD_TEST( fd_epoch_credits_view_init( view, fd_bank_epoch_credits( tip ), tip->epoch_credits_fork_id ) );
+  view->credits[0].base_credits = 2000UL;
+  view->len                     = 1UL;
+  fd_epoch_credits_view_fini( view );
+  FD_TEST( fd_epoch_credits_view_init( view, fd_bank_epoch_credits( tip ), tip->epoch_credits_fork_id ) );
+  FD_TEST( view->credits[0].base_credits==2000UL );
+  fd_epoch_credits_view_fini( view );
 }
 
 static void
@@ -1137,18 +1228,10 @@ test_bank_epoch_credits_fork_id_width( void ) {
   FD_TEST( bank->epoch_credits_fork_id==fork_id );
 }
 
-/* fd_banks_new must reject fork widths above the bank limit. */
-
-static void
-test_bank_max_fork_width_limit( void ) {
-  uchar mem[ FD_BANKS_ALIGN ] __attribute__((aligned(FD_BANKS_ALIGN)));
-  FD_TEST( !fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, FD_BANKS_MAX_BANKS+1UL, 2048UL, 32768UL, 2048UL, 0, 8888UL ) );
-}
-
 static void
 test_bank_stake_delegations_ancestry( void * mem ) {
   fd_banks_t * banks = fd_banks_join(
-      fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 4UL, 2UL, 8UL, 128UL, 8UL, 0, 10000UL ) );
+      fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 4UL, TEST_BANK_CACHE_CNT, 8UL, 128UL, 8UL, 0, 10000UL ) );
   FD_TEST( banks );
 
   fd_bank_t * root = fd_banks_init_bank( banks );
@@ -1178,7 +1261,7 @@ static void
 test_bank_advance_root_prunes_inactive_stakes( void * mem ) {
   for( int feature_active=0; feature_active<=1; feature_active++ ) {
     fd_banks_t * banks = fd_banks_join(
-        fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 4UL, 2UL, 8UL, 128UL, 8UL, 0, 10001UL+(ulong)feature_active ) );
+        fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 4UL, TEST_BANK_CACHE_CNT, 8UL, 128UL, 8UL, 0, 10001UL+(ulong)feature_active ) );
     FD_TEST( banks );
 
     fd_bank_t * root = fd_banks_init_bank( banks );
@@ -1241,7 +1324,7 @@ test_bank_advance_root_prunes_inactive_stakes( void * mem ) {
     FD_TEST( stake_delegation->deactivation_epoch==USHORT_MAX );
     test_bank_stake_delegations_frontier_unmark( sibling );
 
-    fd_banks_advance_root( banks, child->idx );
+    fd_banks_advance_root( banks, child->idx, NULL );
     FD_TEST( !!test_stake_delegations_contains(
         stake_delegations, &stake_account )==!feature_active );
   }
@@ -1256,6 +1339,27 @@ main( int argc, char ** argv ) {
   if( spill_fd!=FD_STAKE_DELEGATIONS_FD ) {
     FD_TEST( dup2( spill_fd, FD_STAKE_DELEGATIONS_FD )==FD_STAKE_DELEGATIONS_FD );
     FD_TEST( !close( spill_fd ) );
+  }
+
+  int epoch_credits_fd = memfd_create( "bank_epoch_credits_spill", 0 );
+  FD_TEST( epoch_credits_fd>=0 );
+  if( epoch_credits_fd!=FD_EPOCH_CREDITS_FD ) {
+    FD_TEST( dup2( epoch_credits_fd, FD_EPOCH_CREDITS_FD )==FD_EPOCH_CREDITS_FD );
+    FD_TEST( !close( epoch_credits_fd ) );
+  }
+
+  int cost_tracker_fd = memfd_create( "bank_cost_tracker_spill", 0 );
+  FD_TEST( cost_tracker_fd>=0 );
+  if( cost_tracker_fd!=FD_COST_TRACKER_FD ) {
+    FD_TEST( dup2( cost_tracker_fd, FD_COST_TRACKER_FD )==FD_COST_TRACKER_FD );
+    FD_TEST( !close( cost_tracker_fd ) );
+  }
+
+  int vote_stakes_fd = memfd_create( "bank_vote_stakes_spill", 0 );
+  FD_TEST( vote_stakes_fd>=0 );
+  if( vote_stakes_fd!=FD_VOTE_STAKES_FD ) {
+    FD_TEST( dup2( vote_stakes_fd, FD_VOTE_STAKES_FD )==FD_VOTE_STAKES_FD );
+    FD_TEST( !close( vote_stakes_fd ) );
   }
 
   fd_pubkey_t key_0 = { .ul[0] = 1 };
@@ -1276,9 +1380,8 @@ main( int argc, char ** argv ) {
   fd_wksp_t * wksp          = fd_wksp_new( wksp_mem, "snapin", 1U, wksp_part_max, wksp_data_max ); FD_TEST( wksp );
   fd_shmem_join_anonymous( "snapin", FD_SHMEM_JOIN_MODE_READ_WRITE, wksp, wksp_mem, FD_SHMEM_NORMAL_PAGE_SZ, mem_req>>FD_SHMEM_NORMAL_LG_PAGE_SZ );
 
-  test_bank_max_fork_width_limit();
 
-  ulong const fp = fd_banks_footprint( 16UL, 8UL, 2048UL, 2048UL );
+  ulong const fp = fd_banks_footprint( 16UL, TEST_BANK_CACHE_CNT, 2048UL, 2048UL );
   uchar * mem = fd_wksp_alloc_laddr( wksp, fd_banks_align(), fp, 1UL );
   FD_TEST( mem );
 # if !FD_HAS_MSAN
@@ -1287,7 +1390,7 @@ main( int argc, char ** argv ) {
 
   test_bank_stake_delegations_ancestry( mem );
 
-  mem = fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, 4UL, 2048UL, 32768UL, 2048UL, 0, 8888UL );
+  mem = fd_banks_new( mem, FD_STAKE_DELEGATIONS_FD, 16UL, TEST_BANK_CACHE_CNT, 2048UL, 32768UL, 2048UL, 0, 8888UL );
   FD_TEST( mem );
 
   /* Init banks */
@@ -1505,19 +1608,19 @@ main( int argc, char ** argv ) {
      Also, verify that the stake delegations have been correctly
      applied to the new root. */
 
-  fd_banks_advance_root( banks, bank2->idx );
+  fd_banks_advance_root( banks, bank2->idx, NULL );
   fd_bank_t * new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root->f.slot == 2UL );
   FD_TEST( new_root == bank2 );
 
-  fd_banks_advance_root( banks, bank6->idx );
+  fd_banks_advance_root( banks, bank6->idx, NULL );
   new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root->f.slot == 6UL );
   FD_TEST( new_root == bank6 );
 
-  fd_banks_advance_root( banks, bank7->idx );
+  fd_banks_advance_root( banks, bank7->idx, NULL );
   new_root = fd_banks_root( banks );
   FD_TEST( new_root );
   FD_TEST( new_root->f.slot == 7UL );
@@ -1588,9 +1691,24 @@ main( int argc, char ** argv ) {
 
   /* Set the cost tracker to some non-zero values. */
 
+  /* bank11 shares its epoch credits set with bank9.  Clearing bank11
+     gives it a fresh, empty set and leaves bank9's set intact. */
+  fd_epoch_credits_view_t ec_view[1];
+  FD_TEST( fd_epoch_credits_view_init( ec_view, fd_bank_epoch_credits( bank11 ), bank11->epoch_credits_fork_id ) );
+  ec_view->credits[0].base_credits = 77UL;
+  ec_view->len                     = 1UL;
+  fd_epoch_credits_view_fini( ec_view );
+
   fd_banks_clear_bank( banks, bank11 );
   FD_TEST( bank11->f.slot == 0UL );
   FD_TEST( bank11->f.capitalization == 0UL );
+
+  FD_TEST( fd_epoch_credits_view_init( ec_view, fd_bank_epoch_credits( bank11 ), bank11->epoch_credits_fork_id ) );
+  FD_TEST( ec_view->len==0UL );
+  fd_epoch_credits_view_fini( ec_view );
+  FD_TEST( fd_epoch_credits_view_init( ec_view, fd_bank_epoch_credits( bank9 ), bank9->epoch_credits_fork_id ) );
+  FD_TEST( ec_view->len==1UL && ec_view->credits[0].base_credits==77UL );
+  fd_epoch_credits_view_fini( ec_view );
 
   test_bank_advancing( mem );
 
@@ -1616,10 +1734,12 @@ main( int argc, char ** argv ) {
 
   test_bank_clear( mem );
   test_bank_epoch_credits_singleton( mem );
+  test_bank_epoch_credits_init_bank_set( mem );
+  test_bank_epoch_credits_disk_cache( mem );
   test_bank_epoch_credits_fork_id_width();
 
-  FD_TEST( fd_vote_stakes_footprint( 1UL, FD_BANKS_MAX_BANKS )>0UL );
-  FD_TEST( fd_vote_stakes_footprint( 1UL, FD_BANKS_MAX_BANKS+1UL )==0UL );
+  FD_TEST( fd_vote_stakes_footprint( 1UL, FD_BANKS_MAX_BANKS )==fd_vote_stakes_footprint( 1UL, 1UL ) );
+  FD_TEST( fd_vote_stakes_footprint( 1UL, 0UL )==0UL );
 
   FD_LOG_NOTICE(( "pass" ));
 

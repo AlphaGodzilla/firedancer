@@ -13,7 +13,8 @@
 #define TEST_FOOTPRINT (1792UL*1024UL*1024UL)
 uchar * footprint;
 /* verify used with depth==100 and depth==300 */
-uint  verify_scratch[ 300UL*(FD_RDISP_MAX_ACCT_PER_TXN+1UL)+2UL ];
+#define TEST_ACCT_EXTRA (64UL)
+uint  verify_scratch[ 300UL*(FD_RDISP_MAX_ACCT_PER_TXN+1UL)+TEST_ACCT_EXTRA+2UL ];
 
 #define SEED 17UL
 
@@ -188,6 +189,7 @@ add_txn3( fd_rdisp_t *         rdisp,
   fd_rdisp_neww_t neww[ fd_rdisp_neww_word_cnt ]; /* Also a bitset, but based on position in the transaction */
 
   ulong ret = fd_rdisp_add_txn( rdisp, tag, txn, payload, _alt, serializing, writers_bitset ? neww : NULL );
+  if( !writers_bitset ) return ret; /* neww is only populated when tracking */
 
   acct = (fd_acct_addr_t *)fd_type_pun( payload );
   ulong new_writers = 0UL;
@@ -241,6 +243,74 @@ pop_option( ulong * indices,
   return 0UL;
 }
 
+/* test_extra_fallback_gate covers the fallback of
+   fd_rdisp_add_extra_pseudo_txn, taken when the account's last
+   reference is in a later block.  The edge-free pseudo-transaction it
+   creates must not run before any node already inserted in its block,
+   here U, a later writer of A.  S stands in for a serializing
+   transaction that wrote A through an unresolved ALT.  U is added after
+   the drain without LtHash tracking, so nothing in block 0 waits on it
+   and every other node of block 0 can complete while U is held.
+   later_cnt extras for accounts with no reference in the lane follow on
+   the inline path, and their completions must not count toward the
+   fallback's gate. */
+static void
+test_extra_fallback_gate( fd_rdisp_t * disp,
+                          fd_rng_t   * rng,
+                          ulong        later_cnt ) {
+  ulong w[1] = { 0UL };
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 0UL ), 1UL ) );
+  ulong t0    = add_txn3( disp, rng, tag( 0UL ), 'F', "A", "", 0, w    ); FD_TEST( t0    ); /* T0 */
+  ulong s     = add_txn3( disp, rng, tag( 0UL ), 'G', "B", "", 1, w    ); FD_TEST( s     ); /* S, serializing */
+  fd_rdisp_add_all_pseudo_txn( disp, tag( 0UL ) );                                          /* drain before the child joins */
+  ulong u     = add_txn3( disp, rng, tag( 0UL ), 'H', "A", "", 0, NULL ); FD_TEST( u     ); /* U */
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 1UL ), 1UL ) );                               /* block 0 is no longer insert-ready */
+  ulong child = add_txn3( disp, rng, tag( 1UL ), 'F', "A", "", 0, NULL ); FD_TEST( child ); /* A's last reference is now in block 1 */
+
+  fd_acct_addr_t acct[1]; memset( acct->b, 'A', 32UL );
+  FD_TEST(  -1==fd_rdisp_add_writable       ( disp, tag( 0UL ), acct ) );
+  FD_TEST( 0UL==fd_rdisp_add_extra_pseudo_txn( disp, tag( 1UL ), acct ) ); /* not schedule-ready */
+  FD_TEST( t0==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) ); fd_rdisp_complete_txn( disp, t0, 1 );
+  FD_TEST( s ==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) ); fd_rdisp_complete_txn( disp, s,  1 );
+  ulong extra = fd_rdisp_add_extra_pseudo_txn( disp, tag( 0UL ), acct );
+  FD_TEST( extra & FD_RDISP_LTHASH_PSEUDO_TXN );
+  for( ulong i=0UL; i<later_cnt; i++ ) {
+    memset( acct->b, (int)('X'+i), 32UL );
+    FD_TEST( fd_rdisp_add_extra_pseudo_txn( disp, tag( 0UL ), acct ) & FD_RDISP_LTHASH_PSEUDO_TXN );
+  }
+  fd_rdisp_verify( disp, verify_scratch );
+
+  /* Hold U in flight and complete everything else that becomes ready.
+     The extra must stay gated throughout. */
+  int   u_dispatched = 0;
+  ulong last;
+  while( (last=fd_rdisp_get_next_ready( disp, tag( 0UL ) )) ) {
+    FD_TEST( last!=extra );
+    if( last==u ) { u_dispatched = 1; continue; }
+    FD_TEST( last & FD_RDISP_LTHASH_PSEUDO_TXN );
+    fd_rdisp_complete_txn( disp, last, 1 );
+  }
+  FD_TEST( u_dispatched );
+  fd_rdisp_complete_txn( disp, u, 1 );
+
+  /* Completing U releases the extra. */
+  int saw_extra = 0;
+  while( (last=fd_rdisp_get_next_ready( disp, tag( 0UL ) )) ) {
+    FD_TEST( last & FD_RDISP_LTHASH_PSEUDO_TXN );
+    saw_extra |= (last==extra);
+    fd_rdisp_complete_txn( disp, last, 1 );
+  }
+  FD_TEST( saw_extra );
+  FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 0UL ) ) );
+
+  /* Block 1 is now schedule-ready.  Its transaction was added without
+     LtHash tracking, so there is nothing to drain. */
+  FD_TEST( child==fd_rdisp_get_next_ready( disp, tag( 1UL ) ) ); fd_rdisp_complete_txn( disp, child, 1 );
+  *w = 0UL;
+  FD_TEST( 0UL==drain_all_ptxn( disp, tag( 1UL ), w ) );
+  FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 1UL ) ) );
+}
+
 typedef struct {
   long timeout;
   uint exec_idx;
@@ -290,8 +360,8 @@ test_mainnet( char const * filename       FD_PARAM_UNUSED,
   uint  cus_consumed[ MAX_TXN_PER_BLOCK ];
   ulong txn_cnt = 0UL;
 
-  FD_TEST( fd_rdisp_footprint( MAX_TXN_PER_BLOCK, 1UL )<TEST_FOOTPRINT );
-  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, MAX_TXN_PER_BLOCK, 1UL, SEED ) );
+  FD_TEST( fd_rdisp_footprint( MAX_TXN_PER_BLOCK, 1UL, 0UL )<TEST_FOOTPRINT );
+  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, MAX_TXN_PER_BLOCK, 1UL, 0UL, SEED ) );
   FD_TEST( disp );
 
   long insert_duration = -fd_tickcount();
@@ -395,8 +465,8 @@ random_test( fd_rng_t * rng,
 
   ulong depth       = 300UL;
   ulong block_depth = 10UL;
-  FD_TEST( fd_rdisp_footprint( depth, block_depth )<=TEST_FOOTPRINT && fd_rdisp_align()<=128UL ); /* if this fails, update the test */
-  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, block_depth, SEED ) );   FD_TEST( disp );
+  FD_TEST( fd_rdisp_footprint( depth, block_depth, 0UL )<=TEST_FOOTPRINT && fd_rdisp_align()<=128UL ); /* if this fails, update the test */
+  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, block_depth, 0UL, SEED ) );   FD_TEST( disp );
 
   const int log_details = 0;
 
@@ -554,6 +624,217 @@ random_test( fd_rng_t * rng,
 }
 
 
+/* With extra account capacity, writers past the base budget and their
+   pseudo-transactions land in the extra range of every pool, which the
+   verifier must cover.  Unstaged entries are taken by demotion and given
+   back by promotion and abandonment, which the verifier's entry count
+   checks. */
+static void
+test_acct_extra( void ) {
+  ulong depth = 8UL;
+  ulong base  = depth*FD_RDISP_MAX_ACCT_PER_TXN;
+  FD_TEST( fd_rdisp_footprint( depth, 4UL, TEST_ACCT_EXTRA )<=TEST_FOOTPRINT );
+  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, 4UL, TEST_ACCT_EXTRA, SEED ) );
+  FD_TEST( disp );
+
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 0UL ), 0UL ) );
+  ulong cnt = base+TEST_ACCT_EXTRA/2UL;
+  fd_acct_addr_t acct[1];
+  for( ulong i=0UL; i<cnt; i++ ) {
+    memset( acct->b, 0, 32UL ); FD_STORE( ulong, acct->b, i+1UL );
+    FD_TEST( 1==fd_rdisp_add_writable( disp, tag( 0UL ), acct ) );
+  }
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==cnt );
+  fd_rdisp_verify( disp, verify_scratch );
+
+  ulong created = 0UL;
+  while( fd_rdisp_add_pseudo_txn( disp, tag( 0UL ) ) ) created++;
+  FD_TEST( created==cnt );
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==0UL );
+  fd_rdisp_verify( disp, verify_scratch );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    ulong idx = fd_rdisp_get_next_ready( disp, tag( 0UL ) );
+    FD_TEST( idx & FD_RDISP_LTHASH_PSEUDO_TXN );
+    fd_rdisp_complete_txn( disp, idx, 1 );
+  }
+  FD_TEST( 0UL==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_verify( disp, verify_scratch );
+
+  /* Demotion registers the lane's writable set as unstaged entries,
+     promotion and abandonment give them back. */
+  ulong k = TEST_ACCT_EXTRA/4UL;
+  for( ulong i=0UL; i<k; i++ ) {
+    memset( acct->b, 0, 32UL ); FD_STORE( ulong, acct->b, i+1UL );
+    FD_TEST( 1==fd_rdisp_add_writable( disp, tag( 0UL ), acct ) );
+  }
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==k );
+  FD_TEST( 0==fd_rdisp_demote_block( disp, tag( 0UL ) ) );
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==0UL );
+  fd_rdisp_verify( disp, verify_scratch );
+  FD_TEST( 0==fd_rdisp_promote_block( disp, tag( 0UL ), 1UL ) );
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 1UL )==k );
+  fd_rdisp_verify( disp, verify_scratch );
+  FD_TEST( 0==fd_rdisp_demote_block( disp, tag( 0UL ) ) );
+  FD_TEST( 0==fd_rdisp_abandon_block( disp, tag( 0UL ) ) );
+  fd_rdisp_verify( disp, verify_scratch );
+
+  fd_rdisp_delete( fd_rdisp_leave( disp ) );
+}
+
+/* Clearing a lane's writable set forgets every writer, so no pseudo-
+   transaction is created for them and demotion registers none of them.
+   Transactions added afterwards without a first-write bitset keep the
+   set empty. */
+static void
+test_clear_writable_set( fd_rng_t * rng ) {
+  ulong depth = 8UL;
+  FD_TEST( fd_rdisp_footprint( depth, 4UL, TEST_ACCT_EXTRA )<=TEST_FOOTPRINT );
+  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, 4UL, TEST_ACCT_EXTRA, SEED ) );
+  FD_TEST( disp );
+  FD_TEST( -1==fd_rdisp_clear_writable_set( disp, tag( 0UL ) ) ); /* no such block */
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 1UL ), FD_RDISP_UNSTAGED ) );
+  FD_TEST( -1==fd_rdisp_clear_writable_set( disp, tag( 1UL ) ) ); /* unstaged */
+
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 0UL ), 0UL ) );
+  ulong w[1] = { 0UL };
+  ulong t0 = add_txn3( disp, rng, tag( 0UL ), 'F', "AB", "", 0, w ); FD_TEST( t0 );
+  fd_acct_addr_t acct[1]; memset( acct->b, 'C', 32UL );
+  FD_TEST( 1==fd_rdisp_add_writable( disp, tag( 0UL ), acct ) );
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==4UL ); /* F, A, B, C */
+
+  FD_TEST( 0==fd_rdisp_clear_writable_set( disp, tag( 0UL ) ) );
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==0UL );
+  FD_TEST( 0UL==fd_rdisp_add_pseudo_txn( disp, tag( 0UL ) ) );
+  ulong t1 = add_txn3( disp, rng, tag( 0UL ), 'G', "A", "", 0, NULL ); FD_TEST( t1 );
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==0UL );
+  fd_rdisp_verify( disp, verify_scratch );
+
+  FD_TEST( t0==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) ); fd_rdisp_complete_txn( disp, t0, 1 );
+  FD_TEST( t1==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) ); fd_rdisp_complete_txn( disp, t1, 1 );
+  FD_TEST( 0UL==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_verify( disp, verify_scratch );
+
+  /* Nothing is parked by demotion or restored by promotion. */
+  FD_TEST( 0==fd_rdisp_demote_block( disp, tag( 0UL ) ) );
+  fd_rdisp_verify( disp, verify_scratch );
+  FD_TEST( 0==fd_rdisp_promote_block( disp, tag( 0UL ), 1UL ) );
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 1UL )==0UL );
+  FD_TEST( 0UL==fd_rdisp_add_pseudo_txn( disp, tag( 0UL ) ) );
+  fd_rdisp_verify( disp, verify_scratch );
+  FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 0UL ) ) );
+  FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 1UL ) ) );
+  fd_rdisp_verify( disp, verify_scratch );
+
+  fd_rdisp_delete( fd_rdisp_leave( disp ) );
+}
+
+/* The ready pop creates pseudo-transactions only for accounts whose
+   last writer has completed and whose reference EMA is under the
+   threshold, so each one is READY on creation.  A new writer takes a
+   ready account back out until it completes.  The plain pop still
+   drains everything. */
+static void
+test_ready_pseudo_txn( fd_rng_t * rng ) {
+  ulong depth = 16UL;
+  FD_TEST( fd_rdisp_footprint( depth, 4UL, TEST_ACCT_EXTRA )<=TEST_FOOTPRINT );
+  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, 4UL, TEST_ACCT_EXTRA, SEED ) );
+  FD_TEST( disp );
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 0UL ), 0UL ) );
+  fd_rdisp_set_ready_acct_ema_max( disp, 2.0f ); /* every account qualifies */
+
+  ulong w[1] = { 0UL };
+  ulong t0 = add_txn3( disp, rng, tag( 0UL ), 'F', "AB", "", 0, w ); FD_TEST( t0 );
+  ulong t1 = add_txn3( disp, rng, tag( 0UL ), 'G', "C",  "", 0, w ); FD_TEST( t1 );
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==5UL );
+  FD_TEST( fd_rdisp_lane_ready_acct_cnt( disp, 0UL )==0UL );
+  FD_TEST( 0UL==fd_rdisp_add_ready_pseudo_txn( disp, tag( 0UL ) ) );
+
+  /* Both transactions dispatch.  Completing t0 readies F, A and B
+     while G and C still wait on t1. */
+  ulong d0 = fd_rdisp_get_next_ready( disp, tag( 0UL ) ); FD_TEST( d0==t0 || d0==t1 );
+  ulong d1 = fd_rdisp_get_next_ready( disp, tag( 0UL ) ); FD_TEST( d1==t0+t1-d0 );
+  FD_TEST( 0UL==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_complete_txn( disp, t0, 1 );
+  FD_TEST( fd_rdisp_lane_ready_acct_cnt( disp, 0UL )==3UL );
+  fd_acct_addr_t acct[1];
+  for( ulong i=0UL; i<3UL; i++ ) {
+    ulong p = fd_rdisp_add_ready_pseudo_txn( disp, tag( 0UL ) );
+    FD_TEST( p & FD_RDISP_LTHASH_PSEUDO_TXN );
+    fd_rdisp_pseudo_txn_to_addr( disp, p, acct );
+    FD_TEST( acct->b[0]=='F' || acct->b[0]=='A' || acct->b[0]=='B' );
+    FD_TEST( p==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) ); /* READY on creation */
+    fd_rdisp_complete_txn( disp, p, 1 );
+  }
+  FD_TEST( fd_rdisp_lane_ready_acct_cnt( disp, 0UL )==0UL && fd_rdisp_lane_writable_cnt( disp, 0UL )==2UL );
+  FD_TEST( 0UL==fd_rdisp_add_ready_pseudo_txn( disp, tag( 0UL ) ) );
+  fd_rdisp_verify( disp, verify_scratch );
+  fd_rdisp_complete_txn( disp, t1, 1 );
+  FD_TEST( fd_rdisp_lane_ready_acct_cnt( disp, 0UL )==2UL );
+
+  /* A new writer of C takes it back out until it completes.  H, the
+     payer, waits on it too. */
+  ulong t2 = add_txn3( disp, rng, tag( 0UL ), 'H', "C", "", 0, w ); FD_TEST( t2 );
+  FD_TEST( fd_rdisp_lane_ready_acct_cnt( disp, 0UL )==1UL );
+  ulong p = fd_rdisp_add_ready_pseudo_txn( disp, tag( 0UL ) ); FD_TEST( p & FD_RDISP_LTHASH_PSEUDO_TXN );
+  fd_rdisp_pseudo_txn_to_addr( disp, p, acct ); FD_TEST( acct->b[0]=='G' );
+  FD_TEST( 0UL==fd_rdisp_add_ready_pseudo_txn( disp, tag( 0UL ) ) );
+  FD_TEST( t2==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) ); /* real transactions go first */
+  FD_TEST( p ==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_complete_txn( disp, p,  1 );
+  fd_rdisp_complete_txn( disp, t2, 1 );
+  FD_TEST( fd_rdisp_lane_ready_acct_cnt( disp, 0UL )==2UL );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    p = fd_rdisp_add_ready_pseudo_txn( disp, tag( 0UL ) ); FD_TEST( p & FD_RDISP_LTHASH_PSEUDO_TXN );
+    FD_TEST( p==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+    fd_rdisp_complete_txn( disp, p, 1 );
+  }
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==0UL );
+  fd_rdisp_verify( disp, verify_scratch );
+
+  /* Y is read by three transactions and then written by one, which
+     puts its EMA over the threshold, while each payer is referenced
+     once.  Y never readies and the plain pop drains it. */
+  fd_rdisp_set_ready_acct_ema_max( disp, 0.0075f );
+  char const payer[3] = { 'J', 'K', 'L' };
+  for( ulong i=0UL; i<3UL; i++ ) FD_TEST( add_txn3( disp, rng, tag( 0UL ), payer[i], "", "Y", 0, w ) );
+  FD_TEST( add_txn3( disp, rng, tag( 0UL ), 'M', "Y", "", 0, w ) );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    ulong d = fd_rdisp_get_next_ready( disp, tag( 0UL ) ); FD_TEST( d );
+    fd_rdisp_complete_txn( disp, d, 1 );
+  }
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==5UL ); /* J, K, L, M, Y */
+  FD_TEST( fd_rdisp_lane_ready_acct_cnt( disp, 0UL )==4UL );
+  for( ulong i=0UL; i<4UL; i++ ) {
+    p = fd_rdisp_add_ready_pseudo_txn( disp, tag( 0UL ) ); FD_TEST( p & FD_RDISP_LTHASH_PSEUDO_TXN );
+    fd_rdisp_pseudo_txn_to_addr( disp, p, acct ); FD_TEST( acct->b[0]!='Y' );
+    FD_TEST( p==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+    fd_rdisp_complete_txn( disp, p, 1 );
+  }
+  FD_TEST( 0UL==fd_rdisp_add_ready_pseudo_txn( disp, tag( 0UL ) ) );
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==1UL );
+  p = fd_rdisp_add_pseudo_txn( disp, tag( 0UL ) ); FD_TEST( p & FD_RDISP_LTHASH_PSEUDO_TXN );
+  fd_rdisp_pseudo_txn_to_addr( disp, p, acct ); FD_TEST( acct->b[0]=='Y' );
+  FD_TEST( p==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_complete_txn( disp, p, 1 );
+  FD_TEST( fd_rdisp_lane_writable_cnt( disp, 0UL )==0UL );
+  fd_rdisp_verify( disp, verify_scratch );
+
+  /* A write the dispatcher learns of outside a transaction has no
+     writer in front of it, so it is ready at once under the
+     threshold. */
+  fd_rdisp_set_ready_acct_ema_max( disp, 2.0f );
+  fd_acct_addr_t z[1]; memset( z->b, 'Z', 32UL );
+  FD_TEST( 1==fd_rdisp_add_writable( disp, tag( 0UL ), z ) );
+  FD_TEST( fd_rdisp_lane_ready_acct_cnt( disp, 0UL )==1UL );
+  p = fd_rdisp_add_ready_pseudo_txn( disp, tag( 0UL ) ); FD_TEST( p & FD_RDISP_LTHASH_PSEUDO_TXN );
+  FD_TEST( p==fd_rdisp_get_next_ready( disp, tag( 0UL ) ) );
+  fd_rdisp_complete_txn( disp, p, 1 );
+  fd_rdisp_verify( disp, verify_scratch );
+
+  FD_TEST( 0==fd_rdisp_remove_block( disp, tag( 0UL ) ) );
+  fd_rdisp_delete( fd_rdisp_leave( disp ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -569,18 +850,18 @@ main( int     argc,
   ulong        rand_iters = fd_env_strip_cmdline_ulong ( &argc, &argv, "--random-iterations", NULL, 200UL );
   FD_LOG_NOTICE(( "Using --random-iterations %lu", rand_iters ));
 
-  FD_LOG_NOTICE(( "%lu", fd_rdisp_footprint( 65536UL, 2048UL ) ));
-  FD_TEST( fd_rdisp_footprint( 65536UL, 2048UL )==1119192064UL );
+  FD_LOG_NOTICE(( "%lu", fd_rdisp_footprint( 65536UL, 2048UL, 0UL ) ));
+  FD_TEST( fd_rdisp_footprint( 65536UL, 2048UL, 0UL )==1119192064UL );
 
   test_mainnet( block_file, exec_tiles, 20UL, 0UL, 1 );
 
   ulong depth       = 100UL;
   ulong block_depth = 10UL;
-  FD_TEST( fd_rdisp_footprint( depth, block_depth )<=TEST_FOOTPRINT && fd_rdisp_align()<=128UL ); /* if this fails, update the test */
+  FD_TEST( fd_rdisp_footprint( depth, block_depth, 0UL )<=TEST_FOOTPRINT && fd_rdisp_align()<=128UL ); /* if this fails, update the test */
 
   fd_rdisp_staging_lane_info_t lane_info[ 4 ];
 
-  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, block_depth, SEED ) );   FD_TEST( disp );
+  fd_rdisp_t * disp = fd_rdisp_join( fd_rdisp_new( footprint, depth, block_depth, 0UL, SEED ) );   FD_TEST( disp );
 
   /* operations on an unknown block fail */
   FD_TEST( -1==fd_rdisp_remove_block( disp, tag( 1UL ) ) );
@@ -959,6 +1240,57 @@ main( int     argc,
 
   FD_TEST(  0==fd_rdisp_remove_block( disp, tag( 5UL ) ) );
 
+  /* Transactions before pseudo-transactions.  C is written three times
+     and A once, all complete, then both get a READY pseudo-transaction.
+     B's transaction, inserted after them, comes out first, then the two
+     pseudo-transactions in no particular order. */
+  ulong t6[5];
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 6UL ), 1UL ) );
+  *w = 0UL;
+  for( ulong j=0UL; j<3UL; j++ ) FD_TEST( 0UL!=(t6[j]=add_txn3( disp, rng, tag( 6UL ), 'C', "", "J", 0, w )) );
+  for( ulong j=0UL; j<3UL; j++ ) { last = fd_rdisp_get_next_ready( disp, tag( 6UL ) ); FD_TEST( last==t6[j] ); fd_rdisp_complete_txn( disp, last, 1 ); }
+  FD_TEST( 0UL!=(t6[3]=add_txn3( disp, rng, tag( 6UL ), 'A', "", "J", 0, w )) );
+  last = fd_rdisp_get_next_ready( disp, tag( 6UL ) ); FD_TEST( last==t6[3] ); fd_rdisp_complete_txn( disp, last, 1 );
+  FD_TEST( *w==0x5UL ); /* AC */
+  fd_rdisp_add_all_pseudo_txn( disp, tag( 6UL ) ); *w = 0UL;
+  FD_TEST( 0UL!=(t6[4]=add_txn3( disp, rng, tag( 6UL ), 'B', "", "J", 0, w )) );
+  FD_TEST( t6[4]==fd_rdisp_get_next_ready( disp, tag( 6UL ) ) );
+  ulong pa = fd_rdisp_get_next_ready( disp, tag( 6UL ) ); FD_TEST( pa & FD_RDISP_LTHASH_PSEUDO_TXN );
+  fd_rdisp_pseudo_txn_to_addr( disp, pa, paddr ); int first = paddr->b[0];
+  ulong pc = fd_rdisp_get_next_ready( disp, tag( 6UL ) ); FD_TEST( pc & FD_RDISP_LTHASH_PSEUDO_TXN );
+  fd_rdisp_pseudo_txn_to_addr( disp, pc, paddr ); int second = paddr->b[0];
+  FD_TEST( (first=='A' && second=='C') || (first=='C' && second=='A') );
+  FD_TEST( 0UL==fd_rdisp_get_next_ready( disp, tag( 6UL ) ) );
+  fd_rdisp_complete_txn( disp, t6[4], 1 );
+  fd_rdisp_complete_txn( disp, pa,    1 );
+  fd_rdisp_complete_txn( disp, pc,    1 );
+  FD_TEST( 0UL==drain_all_ptxn( disp, tag( 6UL ), w ) );
+  FD_TEST(  0==fd_rdisp_remove_block( disp, tag( 6UL ) ) );
+
+  /* A pseudo-transaction does not cross a serializing boundary.  A's
+     pseudo-transaction is created once A's writer completed and before
+     the serializing S, so it comes out at once while S waits for it,
+     and the transaction after S waits for S like any other. */
+  ulong t7[3];
+  FD_TEST( 0==fd_rdisp_add_block( disp, tag( 7UL ), 1UL ) );
+  *w = 0UL;
+  FD_TEST( 0UL!=(t7[0]=add_txn3( disp, rng, tag( 7UL ), 'A', "", "J", 0, w )) );
+  last = fd_rdisp_get_next_ready( disp, tag( 7UL ) ); FD_TEST( last==t7[0] ); fd_rdisp_complete_txn( disp, last, 1 );
+  ulong p7 = fd_rdisp_add_pseudo_txn( disp, tag( 7UL ) ); FD_TEST( p7 ); *w = 0UL;
+  fd_rdisp_pseudo_txn_to_addr( disp, p7, paddr ); FD_TEST( paddr->b[0]=='A' );
+  FD_TEST( 0UL!=(t7[1]=add_txn3( disp, rng, tag( 7UL ), 'D', "", "J", 1, w )) ); /* S */
+  FD_TEST( 0UL!=(t7[2]=add_txn3( disp, rng, tag( 7UL ), 'E', "", "J", 0, w )) );
+  FD_TEST( p7   ==fd_rdisp_get_next_ready( disp, tag( 7UL ) ) );
+  FD_TEST( 0UL  ==fd_rdisp_get_next_ready( disp, tag( 7UL ) ) ); /* S waits for the pseudo-transaction */
+  fd_rdisp_complete_txn( disp, p7, 1 );
+  FD_TEST( t7[1]==fd_rdisp_get_next_ready( disp, tag( 7UL ) ) );
+  FD_TEST( 0UL  ==fd_rdisp_get_next_ready( disp, tag( 7UL ) ) ); /* E's writer waits for S */
+  fd_rdisp_complete_txn( disp, t7[1], 1 );
+  FD_TEST( t7[2]==fd_rdisp_get_next_ready( disp, tag( 7UL ) ) ); fd_rdisp_complete_txn( disp, t7[2], 1 );
+  FD_TEST( *w==0x18UL ); /* DE */
+  FD_TEST( 0UL==drain_all_ptxn( disp, tag( 7UL ), w ) );
+  FD_TEST(  0==fd_rdisp_remove_block( disp, tag( 7UL ) ) );
+
   /* multi-lane lthash tracking */
   FD_TEST(  0==fd_rdisp_add_block( disp, tag( 0UL ), FD_RDISP_UNSTAGED ) );
   FD_TEST(  0==fd_rdisp_add_block( disp, tag( 1UL ), 1                 ) );
@@ -1004,10 +1336,12 @@ main( int     argc,
 
   FD_TEST(  0==fd_rdisp_remove_block( disp, tag( 0UL ) ) );
 
-  /* Test that add_pseudo_txn adds a reasonable one. prio is based on
-     the value at the time of first touch, not when the ptxn is created
-     though. */
+  /* Test that add_pseudo_txn adds a reasonable one.  With no ready
+     accounts, the coldest account by reference EMA comes out first.
+     prio is based on the value at the time of first touch, not when
+     the ptxn is created though. */
   FD_TEST(  0==fd_rdisp_add_block( disp, tag( 0UL ), 1 ) );
+  fd_rdisp_set_ready_acct_ema_max( disp, 0.0f );
   *w = 0UL;
   for( ulong i=0UL; i<40UL; i++ ) {
     FD_TEST( 0UL!=(t0[0]=add_txn3( disp, rng, tag( 0UL ), 'F',  "BCDE", "JKL", 0, w )) );  FD_TEST( *w==0x3EUL ); /* no A */
@@ -1024,6 +1358,7 @@ main( int     argc,
   drain_all_ptxn( disp, tag( 0UL ), w ); FD_TEST( *w==0UL    );
 
   FD_TEST(  0==fd_rdisp_remove_block( disp, tag( 0UL ) ) );
+  fd_rdisp_set_ready_acct_ema_max( disp, FD_RDISP_READY_ACCT_EMA_MAX );
 
 
   FD_TEST(  0==fd_rdisp_add_block( disp, tag( 0UL ), 1 ) );
@@ -1133,13 +1468,36 @@ main( int     argc,
   drain_all_ptxn( disp, tag( 2UL ), w2 ); FD_TEST( *w2==0UL );
   FD_TEST(  0==fd_rdisp_remove_block( disp, tag( 2UL ) ) );
 
+  test_extra_fallback_gate( disp, rng, 0UL );
+  test_extra_fallback_gate( disp, rng, 3UL );
+
+  /* add_writable on an insert-ready block reports whether this is the
+     first write since the account's last pseudo-transaction. */
+  fd_acct_addr_t acct_a[1]; memset( acct_a->b, 'A', 32UL );
+  FD_TEST( -1==fd_rdisp_add_writable( disp, tag( 7UL ), acct_a ) ); /* unknown block */
+  FD_TEST(  0==fd_rdisp_add_block( disp, tag( 0UL ), 1UL ) );
+  FD_TEST(  1==fd_rdisp_add_writable( disp, tag( 0UL ), acct_a ) );
+  FD_TEST(  0==fd_rdisp_add_writable( disp, tag( 0UL ), acct_a ) );
+  ptxn = fd_rdisp_add_pseudo_txn( disp, tag( 0UL ) );  FD_TEST( ptxn );
+  fd_rdisp_pseudo_txn_to_addr( disp, ptxn, paddr );    FD_TEST( paddr->b[0]=='A' );
+  FD_TEST( 0UL==fd_rdisp_add_pseudo_txn( disp, tag( 0UL ) ) );
+  FD_TEST(  1==fd_rdisp_add_writable( disp, tag( 0UL ), acct_a ) );
+  last = fd_rdisp_get_next_ready( disp, tag( 0UL ) ); FD_TEST( last==ptxn ); fd_rdisp_complete_txn( disp, last, 1 );
+  *w = 0x1UL; /* A */
+  FD_TEST( 0UL==drain_all_ptxn( disp, tag( 0UL ), w ) );
+  FD_TEST(  0==fd_rdisp_remove_block( disp, tag( 0UL ) ) );
+  fd_rdisp_verify( disp, verify_scratch );
+
 
   fd_rdisp_delete( fd_rdisp_leave( disp ) );
 
+  test_acct_extra();
+  test_clear_writable_set( rng );
+  test_ready_pseudo_txn( rng );
 
-  FD_TEST( fd_rdisp_footprint( FD_RDISP_MAX_BLOCK_DEPTH, FD_RDISP_MAX_BLOCK_DEPTH )<=TEST_FOOTPRINT && fd_rdisp_align()<=128UL ); /* if this fails, update the test */
+  FD_TEST( fd_rdisp_footprint( FD_RDISP_MAX_BLOCK_DEPTH, FD_RDISP_MAX_BLOCK_DEPTH, 0UL )<=TEST_FOOTPRINT && fd_rdisp_align()<=128UL ); /* if this fails, update the test */
 
-  disp = fd_rdisp_join( fd_rdisp_new( footprint, FD_RDISP_MAX_BLOCK_DEPTH, FD_RDISP_MAX_BLOCK_DEPTH, SEED ) );
+  disp = fd_rdisp_join( fd_rdisp_new( footprint, FD_RDISP_MAX_BLOCK_DEPTH, FD_RDISP_MAX_BLOCK_DEPTH, 0UL, SEED ) );
   FD_TEST( disp );
   /* Fill block_depth, (remove one, add one) a bunch, then drain*/
   ulong txn_idx[ FD_RDISP_MAX_BLOCK_DEPTH*2UL ];
@@ -1161,8 +1519,37 @@ main( int     argc,
 
   random_test( rng, rand_iters );
 
-  /* test the MAX_SCORE constant */
-  for( ulong i=0UL; i<FD_MAX_TXN_PER_SLOT; i++ ) FD_TEST( FD_RDISP_MAX_SCORE+(float)i < (float)(i+1UL) );
+  /* test fd_rdisp_score over every integer part a block can reach.
+     Pseudo-transactions count toward a block's inserted_cnt, so integer
+     parts reach past the transaction limit.  Below 2^17 the score is
+     the plain sum, bit for bit.  The pseudo-transaction fraction stays
+     in its class as well, and below 2^14 it sorts behind the hottest
+     transaction, see FD_RDISP_PTXN_SCORE. */
+  ulong max_i = FD_MAX_TXN_PER_SLOT+2UL*FD_RDISP_MAX_WRITERS_PER_BLOCK;
+  for( ulong i=0UL; i<max_i; i++ ) {
+    float s = fd_rdisp_score( FD_RDISP_MAX_SCORE, (uint)i );
+    FD_TEST( (float)i<=s && s<(float)(i+1UL) );
+    if( i<(1UL<<17) ) FD_TEST( fd_float_eq( s, FD_RDISP_MAX_SCORE+(float)i ) );
+    float p = fd_rdisp_score( FD_RDISP_PTXN_SCORE, (uint)i );
+    FD_TEST( (float)i<=p && p<(float)(i+1UL) );
+    if( i<(1UL<<14) ) FD_TEST( p>s );
+  }
+  /* At 2^14 the two fractions round to the same float, and at 2^16 the
+     pseudo-transaction sum rounds up to the next integer and is
+     clamped. */
+  FD_TEST( fd_float_eq( fd_rdisp_score( FD_RDISP_PTXN_SCORE, 1U<<14 ), fd_rdisp_score( FD_RDISP_MAX_SCORE, 1U<<14 ) ) );
+  FD_TEST( fd_float_eq( FD_RDISP_PTXN_SCORE+(float)(1U<<16), (float)((1U<<16)+1U) ) );
+  FD_TEST( fd_rdisp_score( FD_RDISP_PTXN_SCORE, 1U<<16 )<(float)((1U<<16)+1U) );
+  /* A mid fraction at the largest integer part is representable, so
+     there is nothing to clamp. */
+  FD_TEST( fd_float_eq( fd_rdisp_score( 0.5f, (uint)(max_i-1UL) ), 0.5f+(float)(max_i-1UL) ) );
+  /* Just below and at 2^19 the plain sum rounds up to the next integer
+     and the clamp returns the float just below it.  The float spacing
+     is 2^-5 below 2^19 and 2^-4 from it. */
+  FD_TEST( fd_float_eq( FD_RDISP_MAX_SCORE+(float)((1UL<<19)-1UL), (float)(1UL<<19)       ) );
+  FD_TEST( fd_float_eq( FD_RDISP_MAX_SCORE+(float)(1UL<<19),       (float)((1UL<<19)+1UL) ) );
+  FD_TEST( fd_float_eq( fd_rdisp_score( FD_RDISP_MAX_SCORE, (uint)((1UL<<19)-1UL) ), 524287.96875f ) );
+  FD_TEST( fd_float_eq( fd_rdisp_score( FD_RDISP_MAX_SCORE, (uint)(1UL<<19)       ), 524288.9375f  ) );
 
   fd_rng_delete( fd_rng_leave( rng ) );
 

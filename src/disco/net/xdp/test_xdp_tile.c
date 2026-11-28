@@ -289,7 +289,7 @@ main( int     argc,
   /* Mock a topology */
   static fd_topo_t topo[1];
   fd_topob_wksp( topo, "wksp" );
-  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "net", "wksp", "wksp", cpu_idx, 0, 0, 0, 0 );
+  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "net", "wksp", "wksp", cpu_idx, 0, 0, 0 );
   topo_tile->xdp.xdp_rx_queue_size = (uint)rxq_depth;
   topo_tile->xdp.xdp_tx_queue_size = (uint)txq_depth;
   topo_tile->xdp.free_ring_depth   = (uint)txq_depth;
@@ -882,7 +882,7 @@ main( int     argc,
 
     /* Pop frame off FILL ring */
     FD_TEST( xdp_fr_ring_prod!=xdp_fr_ring_cons );
-    ulong const rx_frame_off = fr_frame_ring[ xdp_fr_ring_cons & (ring_fr_depth-1) ];
+    ulong const rx_frame_off = fr_frame_ring[ xdp_fr_ring_cons & (ring_fr_depth-1) ] + (ulong)i*37UL; /* exercise unaligned offsets */
     xdp_fr_ring_cons++;
 
     /* Write packet into frame */

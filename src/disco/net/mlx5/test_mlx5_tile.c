@@ -82,11 +82,11 @@ test_hardware( char const * rdma_name,
                uint         rx_depth,
                uint         tx_depth,
                ulong        tile_cnt ) {
-  FD_TEST( tile_cnt==1UL || tile_cnt==2UL );
+  FD_TEST( tile_cnt && tile_cnt<=FD_MLX5_TILE_MAX );
   ulong queue_footprint = fd_mlx5_queue_footprint( rx_depth, tx_depth );
   FD_TEST( queue_footprint );
-  fd_mlx5_tile_t        tile  [2];
-  fd_mlx5_uverbs_tile_t queues[2];
+  fd_mlx5_tile_t        tile  [ FD_MLX5_TILE_MAX ];
+  fd_mlx5_uverbs_tile_t queues[ FD_MLX5_TILE_MAX ];
   fd_memset( tile, 0, sizeof(tile) );
   for( ulong i=0UL; i<tile_cnt; i++ ) {
     void * queue_memory = mmap( NULL, queue_footprint, PROT_READ | PROT_WRITE,
@@ -156,7 +156,7 @@ test_rx_routes( void ) {
   FD_TEST( fd_topob_new( topo, "test_mlx5_rx_routes" ) );
   fd_topob_wksp( topo, "net_umem" );
 
-  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "mlx5", "net_umem", "net_umem", 0UL, 0, 0, 0, 0 );
+  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "mlx5", "net_umem", "net_umem", 0UL, 0, 0, 0 );
   fd_topo_obj_t * umem_obj = fd_topob_obj( topo, "dcache", "net_umem" );
   fd_pod_insert_cstr( topo->props, "net.provider", "mlx5" );
   fd_pod_insertf_ulong( topo->props, umem_obj->id, "net.%lu.umem", 0UL );
@@ -165,9 +165,8 @@ test_rx_routes( void ) {
   topo_tile->mlx5.net.gossip_listen_port        = 8001U;
   topo_tile->mlx5.net.repair_client_listen_port = 8002U;
   topo_tile->mlx5.net.repair_serve_listen_port  = 8003U;
-  topo_tile->mlx5.net.txsend_src_port           = 8004U;
 
-  fd_topo_tile_t * topo_tile1 = fd_topob_tile( topo, "mlx5", "net_umem", "net_umem", 1UL, 0, 0, 0, 0 );
+  fd_topo_tile_t * topo_tile1 = fd_topob_tile( topo, "mlx5", "net_umem", "net_umem", 1UL, 0, 0, 0 );
   fd_topo_obj_t *  umem_obj1  = fd_topob_obj( topo, "dcache", "net_umem" );
   fd_pod_insertf_ulong( topo->props, umem_obj1->id, "net.%lu.umem", 1UL );
   topo_tile1->mlx5.batch_size = 8U;
@@ -177,12 +176,9 @@ test_rx_routes( void ) {
   fd_topos_net_rx_link( topo, "net_quic",   0UL, 128UL );
   fd_topos_net_rx_link( topo, "net_shred",  0UL, 128UL );
   fd_topos_net_rx_link( topo, "net_gossvf", 0UL, 128UL );
-  fd_topos_net_rx_link( topo, "net_repair", 0UL, 128UL );
   fd_topos_net_rx_link( topo, "net_rserve", 0UL, 128UL );
-  fd_topos_net_rx_link( topo, "net_txsend", 0UL, 128UL );
   fd_topos_net_rx_link( topo, "net_quic",   1UL, 128UL );
   fd_topos_net_rx_link( topo, "net_shred",  1UL, 128UL );
-  fd_topos_net_rx_link( topo, "net_repair", 1UL, 128UL );
   for( ulong i=0UL; i<topo_tile->out_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ topo_tile->out_link_id[ i ] ];
     FD_TEST( link->dcache_obj_id==umem_obj->id );
@@ -200,39 +196,28 @@ test_rx_routes( void ) {
 
   ulong out_idx;
   ulong proto;
-  FD_TEST( fd_net_rx_dst_port_lookup( &tile->net, 8001U, 64UL, &out_idx, &proto ) );
+  FD_TEST( fd_net_rx_dst_port_lookup( &tile->net, 8001U, &out_idx, &proto ) );
   FD_TEST( out_idx==fd_topo_find_tile_out_link( topo, topo_tile, "net_gossvf", 0UL ) );
   FD_TEST( proto==DST_PROTO_GOSSIP );
 
-  FD_TEST( fd_net_rx_dst_port_lookup( &tile->net, 8002U, AG_REPAIR_RESPONSE_MAX_SZ+1UL, &out_idx, &proto ) );
+  FD_TEST( fd_net_rx_dst_port_lookup( &tile->net, 8002U, &out_idx, &proto ) );
   FD_TEST( out_idx==fd_topo_find_tile_out_link( topo, topo_tile, "net_shred", 0UL ) );
   FD_TEST( proto==DST_PROTO_REPAIR );
-  FD_TEST( fd_net_rx_dst_port_lookup( &tile->net, 8002U, sizeof(fd_repair_ping_t), &out_idx, &proto ) );
-  FD_TEST( out_idx==fd_topo_find_tile_out_link( topo, topo_tile, "net_repair", 0UL ) );
-  FD_TEST( proto==DST_PROTO_REPAIR );
 
-  FD_TEST( fd_net_rx_dst_port_lookup( &tile->net, 8003U, 64UL, &out_idx, &proto ) );
+  FD_TEST( fd_net_rx_dst_port_lookup( &tile->net, 8003U, &out_idx, &proto ) );
   FD_TEST( out_idx==fd_topo_find_tile_out_link( topo, topo_tile, "net_rserve", 0UL ) );
   FD_TEST( proto==DST_PROTO_RSERVE );
-
-  FD_TEST( fd_net_rx_dst_port_lookup( &tile->net, 8004U, 64UL, &out_idx, &proto ) );
-  FD_TEST( out_idx==fd_topo_find_tile_out_link( topo, topo_tile, "net_txsend", 0UL ) );
-  FD_TEST( proto==DST_PROTO_SEND );
-  FD_TEST( !fd_net_rx_dst_port_lookup( &tile->net, 9999U, 64UL, &out_idx, &proto ) );
 
   fd_mlx5_tile_t tile1[1];
   fd_memset( tile1, 0, sizeof(tile1) );
   fd_net_rx_dst_ports_init( &tile1->net, topo, topo_tile1 );
 
-  FD_TEST( fd_net_rx_dst_port_lookup( &tile1->net, 9000U, 64UL, &out_idx, &proto ) );
+  FD_TEST( fd_net_rx_dst_port_lookup( &tile1->net, 9000U, &out_idx, &proto ) );
   FD_TEST( out_idx==fd_topo_find_tile_out_link( topo, topo_tile1, "net_quic", 1UL ) );
   FD_TEST( proto==DST_PROTO_TPU_UDP );
 
-  FD_TEST( fd_net_rx_dst_port_lookup( &tile1->net, 9001U, AG_REPAIR_RESPONSE_MAX_SZ+1UL, &out_idx, &proto ) );
+  FD_TEST( fd_net_rx_dst_port_lookup( &tile1->net, 9001U, &out_idx, &proto ) );
   FD_TEST( out_idx==fd_topo_find_tile_out_link( topo, topo_tile1, "net_shred", 1UL ) );
-  FD_TEST( proto==DST_PROTO_REPAIR );
-  FD_TEST( fd_net_rx_dst_port_lookup( &tile1->net, 9001U, sizeof(fd_repair_ping_t), &out_idx, &proto ) );
-  FD_TEST( out_idx==fd_topo_find_tile_out_link( topo, topo_tile1, "net_repair", 1UL ) );
   FD_TEST( proto==DST_PROTO_REPAIR );
 }
 
@@ -677,7 +662,7 @@ main( int     argc,
   FD_TEST( fd_topob_new( topo, "test_mlx5_tile" ) );
   fd_topo_wksp_t * topo_wksp = fd_topob_wksp( topo, "wksp" );
   topo_wksp->wksp = wksp;
-  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "mlx5", "wksp", "wksp", cpu_idx, 0, 0, 0, 0 );
+  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "mlx5", "wksp", "wksp", cpu_idx, 0, 0, 0 );
   topo_tile->mlx5.rx_queue_size = (uint)rxq_depth;
   topo_tile->mlx5.tx_queue_size = (uint)txq_depth;
   topo_tile->mlx5.batch_size    = batch_size;

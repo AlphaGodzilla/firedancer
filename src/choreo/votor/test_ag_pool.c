@@ -1344,7 +1344,7 @@ test_parent_ready_upon_finalization( void ) {
     if( event( i )->kind==AG_POOL_EVENT_CERT_CREATED ) cert_created++;
     if( event( i )->kind==AG_POOL_EVENT_PARENT_READY ) parent_ready_cnt++;
   }
-  FD_TEST( cert_created==3UL );
+  FD_TEST( cert_created==2UL );
   FD_TEST( parent_ready_cnt==0UL );
 
   drain_events( pool );
@@ -1428,6 +1428,56 @@ test_safe_to_notar_fast_final_cert_only( void ) {
     FD_TEST( ag_pool_add_vote( pool, &vote, 0, bad, &quorum_reached )==AG_POOL_SUCCESS );
   }
 
+  FD_TEST( drained_safe_to_notar( pool, slot2, hash2 ) );
+
+  teardown_pool( pool );
+}
+
+/* Firedancer-only test.
+
+   Votes for a block are verified once they reach the safe-to-notar
+   threshold, before its parent is certified, so a forged vote is
+   reported by the vote that reaches it.  Votes after that, and the
+   parent cert releasing the block, verify nothing. */
+
+static void
+test_safe_to_notar_verifies_before_parent_cert( void ) {
+  ag_pool_t * pool = setup_pool();
+
+  ulong     slot1 = 1UL;
+  ulong     slot2 = 2UL;
+  ag_block_hash_t hash1; random_hash( hash1 );
+  ag_block_hash_t hash2; random_hash( hash2 );
+
+  ag_block_id_t child  = ag_block_id( slot2, hash2 );
+  ag_block_id_t parent = ag_block_id( slot1, hash1 );
+  ag_pool_add_block( pool, &child, &parent, bad );
+  drain_events( pool );
+
+  ag_vote_t skip = ag_vote_construct_skip( sec_sign_fn, &g_sk[0], test_bls_public_key, slot2, 0, TEST_SHRED_VERSION );
+  FD_TEST( ag_pool_add_vote( pool, &skip, 0, bad, &quorum_reached )==AG_POOL_SUCCESS );
+  int forged_reported = 0;
+  for( ulong v=1UL; v<7UL; v++ ) {
+    ag_vote_t vote = ag_vote_construct_notar( sec_sign_fn, &g_sk[ v==3UL ? 4UL : v ], test_bls_public_key, slot2, hash2, (ushort)v, TEST_SHRED_VERSION );
+    FD_TEST( ag_pool_add_vote( pool, &vote, 0, bad, &quorum_reached )==AG_POOL_SUCCESS );
+    forged_reported |= fd_bls_set_test( bad, 3UL );
+  }
+  FD_TEST( forged_reported );
+  FD_TEST( !drained_safe_to_notar( pool, slot2, hash2 ) );
+
+  ulong parked_cnt = ag_pool_metrics( pool ).bls_verify_cnt;
+  for( ulong v=7UL; v<9UL; v++ ) {
+    ag_vote_t late = ag_vote_construct_skip( sec_sign_fn, &g_sk[v], test_bls_public_key, slot2, (ushort)v, TEST_SHRED_VERSION );
+    FD_TEST( ag_pool_add_vote( pool, &late, 0, bad, &quorum_reached )==AG_POOL_SUCCESS );
+  }
+  FD_TEST( ag_pool_metrics( pool ).bls_verify_cnt==parked_cnt );
+
+  ag_vote_notar_t nv[ NV ];
+  for( ulong v=0UL; v<NV; v++ ) nv[v] = ag_vote_construct_notar( sec_sign_fn, &g_sk[v], test_bls_public_key, slot1, hash1, (ushort)v, TEST_SHRED_VERSION ).notar;
+  ag_cert_t c = cert_build_fast_final( nv, NV, g_epoch_info );
+  ulong verify_cnt = ag_pool_metrics( pool ).bls_verify_cnt;
+  FD_TEST( ag_pool_add_cert( pool, &c, 1, bad )==AG_POOL_SUCCESS );
+  FD_TEST( fd_bls_set_is_null( bad ) && ag_pool_metrics( pool ).bls_verify_cnt==verify_cnt );
   FD_TEST( drained_safe_to_notar( pool, slot2, hash2 ) );
 
   teardown_pool( pool );
@@ -1523,6 +1573,7 @@ test_s2n_waiting_every_child( void ) {
   add_notar_votes( pool, slot2, hash2, 1UL, 6UL );
   add_notar_votes( pool, slot5, hash5, 1UL, 6UL );
 
+  ulong verify_cnt = ag_pool_metrics( pool ).bls_verify_cnt;
   ag_pool_add_block( pool, &child_2, &parent, bad );
   ag_pool_add_block( pool, &child_5, &parent, bad );
   ag_pool_add_block( pool, &child_2, &parent, bad );
@@ -1530,11 +1581,14 @@ test_s2n_waiting_every_child( void ) {
   FD_TEST( s2n_waiting_cnt( pool )==2UL );
   FD_TEST( s2n_waiting( pool, &parent, &child_2 ) );
   FD_TEST( s2n_waiting( pool, &parent, &child_5 ) );
+  FD_TEST( ag_pool_metrics( pool ).bls_verify_cnt>verify_cnt );
 
   ag_vote_notar_t nv[ NV ];
   for( ulong v=0UL; v<7UL; v++ ) nv[v] = ag_vote_construct_notar( sec_sign_fn, &g_sk[v], test_bls_public_key, slot1, hash1, (ushort)v, TEST_SHRED_VERSION ).notar;
   ag_cert_t c = cert_build_notar( nv, 7UL, g_epoch_info );
-  FD_TEST( ag_pool_add_cert( pool, &c, 0, bad )==AG_POOL_SUCCESS );
+  verify_cnt = ag_pool_metrics( pool ).bls_verify_cnt;
+  FD_TEST( ag_pool_add_cert( pool, &c, 1, bad )==AG_POOL_SUCCESS );
+  FD_TEST( ag_pool_metrics( pool ).bls_verify_cnt==verify_cnt );
 
   int   got_2 = 0;
   int   got_5 = 0;
@@ -1928,7 +1982,7 @@ test_standstill_iter_order( void ) {
   add_final_votes( pool, 6UL, 0UL, 7UL );
 
   ag_block_hash_t h7; random_hash( h7 );
-  add_notar_votes( pool, 7UL, h7, 0UL, 7UL ); /* notar and notar-fallback certs */
+  add_notar_votes( pool, 7UL, h7, 0UL, 7UL ); /* notar cert, no notar-fallback cert */
   add_final_votes( pool, 7UL, 0UL, 1UL );
 
   ag_block_hash_t h8[ 4 ]; for( ulong i=0UL; i<4UL; i++ ) random_hash( h8[ i ] );
@@ -1956,7 +2010,6 @@ test_standstill_iter_order( void ) {
     { 6UL, 0, AG_CERT_KIND_FINAL,          NULL },
     { 6UL, 1, AG_VOTE_KIND_FINAL,          NULL },
     { 7UL, 0, AG_CERT_KIND_NOTAR,          h7   },
-    { 7UL, 0, AG_CERT_KIND_NOTAR_FALLBACK, h7   },
     { 7UL, 1, AG_VOTE_KIND_NOTAR,          h7   },
     { 7UL, 1, AG_VOTE_KIND_FINAL,          NULL },
     { 8UL, 0, AG_CERT_KIND_NOTAR_FALLBACK, h8[0]},
@@ -1992,14 +2045,14 @@ test_standstill_iter_order( void ) {
   ag_vote_t skip2 = ag_vote_construct_skip          ( sec_sign_fn, &g_sk[0], test_bls_public_key, 2UL,          (ushort)0, TEST_SHRED_VERSION );
   ag_vote_t nf8   = ag_vote_construct_notar_fallback( sec_sign_fn, &g_sk[0], test_bls_public_key, 8UL, h8[ 3 ], (ushort)0, TEST_SHRED_VERSION );
   ag_standstill_t standstill = recover_from_standstill( pool );
-  FD_TEST( standstill.cert_cnt==11UL && standstill.vote_cnt==12UL );
+  FD_TEST( standstill.cert_cnt==10UL && standstill.vote_cnt==12UL );
   FD_TEST( !memcmp( ag_vote_sig( &standstill.votes[  0 ] ), ag_vote_sig( &skip2 ), sizeof(fd_bls_sig_t) ) );
   FD_TEST( !memcmp( ag_vote_sig( &standstill.votes[  4 ] ), ag_vote_sig( &sf5   ), sizeof(fd_bls_sig_t) ) );
   FD_TEST( !memcmp( ag_vote_sig( &standstill.votes[ 11 ] ), ag_vote_sig( &nf8   ), sizeof(fd_bls_sig_t) ) );
 
   add_notar_votes( pool, 1UL, h1, 0UL, 10UL ); /* fast-finalizes slot 1 too */
   standstill = recover_from_standstill( pool );
-  FD_TEST( standstill.cert_cnt==10UL && standstill.vote_cnt==12UL );
+  FD_TEST( standstill.cert_cnt==9UL && standstill.vote_cnt==12UL );
   FD_TEST( standstill.certs[ 0 ].kind==AG_CERT_KIND_FAST_FINAL && ag_cert_slot( &standstill.certs[ 0 ] )==1UL );
   FD_TEST( ag_cert_slot( &standstill.certs[ 1 ] )==2UL );
 
@@ -2060,12 +2113,12 @@ test_standstill_iter_prune( void ) {
   FD_TEST( ag_pool_finalized_slot( pool )==20UL );
   FD_TEST( !contains_slot( pool, 3UL ) && min_live_slot( pool )==12UL );
 
-  uint const kind[ 3 ] = { AG_CERT_KIND_FAST_FINAL, AG_CERT_KIND_NOTAR, AG_CERT_KIND_NOTAR_FALLBACK }; /* 11 notar votes certify all three */
+  uint const kind[ 2 ] = { AG_CERT_KIND_FAST_FINAL, AG_CERT_KIND_NOTAR }; /* 11 notar votes certify both, notar-fallback is implied */
   ulong cnt = 0UL;
   for( ag_pool_standstill_iter_next( iter, pool ); !ag_pool_standstill_iter_done( iter ); ag_pool_standstill_iter_next( iter, pool ) ) {
-    ulong slot = 12UL + fd_ulong_if( cnt<36UL, cnt/4UL, 9UL+cnt-36UL );
-    ulong pos  = fd_ulong_if( cnt<36UL, cnt%4UL, 3UL );
-    if( pos==3UL ) {
+    ulong slot = 12UL + fd_ulong_if( cnt<27UL, cnt/3UL, 9UL+cnt-27UL );
+    ulong pos  = fd_ulong_if( cnt<27UL, cnt%3UL, 2UL );
+    if( pos==2UL ) {
       FD_TEST( iter->is_vote && iter->vote.kind==AG_VOTE_KIND_NOTAR && ag_vote_slot( &iter->vote )==slot );
       FD_TEST( !memcmp( iter->vote.notar.block_hash, h[ slot ], sizeof(ag_block_hash_t) ) );
     } else {
@@ -2073,7 +2126,7 @@ test_standstill_iter_prune( void ) {
     }
     cnt++;
   }
-  FD_TEST( cnt==9UL*4UL+10UL );
+  FD_TEST( cnt==9UL*3UL+10UL );
 
   ag_standstill_t standstill = recover_from_standstill( pool );
   FD_TEST( standstill.slot==21UL && standstill.cert_cnt==1UL && standstill.vote_cnt==10UL );
@@ -2252,6 +2305,7 @@ main( int     argc,
   test_add_block_root_jump();
   test_safe_to_notar_notar_cert_only();
   test_safe_to_notar_fast_final_cert_only();
+  test_safe_to_notar_verifies_before_parent_cert();
   test_safe_to_notar_awaiting_votes();
   test_safe_to_notar_not_queued_for_parent_cert();
   test_s2n_waiting_every_child();

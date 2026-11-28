@@ -118,7 +118,7 @@ test_env_create( void ) {
   fd_topob_new( topo, "execle" );
   fd_topo_wksp_t * topo_wksp = fd_topob_wksp( topo, "execle" );
   topo_wksp->wksp = env->mini->wksp;
-  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "execle", "execle", "execle", 0UL, 0, 0, 0, 0 );
+  fd_topo_tile_t * topo_tile = fd_topob_tile( topo, "execle", "execle", "execle", 0UL, 0, 0, 0 );
   topo_tile->execle.max_live_slots = MAX_LIVE_SLOTS;
 
   void * tile_mem = fd_wksp_alloc_laddr( env->mini->wksp, scratch_align(), scratch_footprint( topo_tile ), TOPO_TAG );
@@ -229,10 +229,8 @@ test_build_vote_txn( fd_txn_p_t * out,
 
   fd_memset( out, 0, sizeof(fd_txn_p_t) );
   FD_TEST( fd_txn_build_p( builder, out ) );
-  FD_TEST( fd_txn_is_simple_vote_transaction( TXN(out), out->payload ) );
   out->pack_cu.non_execution_cus                 = 1000U;
   out->pack_cu.requested_exec_plus_acct_data_cus = 300000U;
-  out->flags = FD_TXN_P_FLAGS_IS_SIMPLE_VOTE;
   fd_txn_builder_delete( builder );
 }
 
@@ -267,10 +265,8 @@ test_build_vote_authorize_txn( fd_txn_p_t * out,
 
   fd_memset( out, 0, sizeof(fd_txn_p_t) );
   FD_TEST( fd_txn_build_p( builder, out ) );
-  FD_TEST( fd_txn_is_simple_vote_transaction( TXN(out), out->payload ) );
   out->pack_cu.non_execution_cus                 = 1000U;
   out->pack_cu.requested_exec_plus_acct_data_cus = 300000U;
-  out->flags = FD_TXN_P_FLAGS_IS_SIMPLE_VOTE;
   fd_txn_builder_delete( builder );
 }
 
@@ -827,14 +823,16 @@ test_assert_txn_ns_dt_ordered( fd_txn_ns_dt_t const * dt ) {
 }
 
 FD_UNIT_TEST( execle_seccomp ) {
-  int   out_fds[4];
-  ulong nfds = populate_allowed_fds( NULL, NULL, 4UL, out_fds );
-  FD_TEST( nfds>=3 && nfds<=4 );
+  int   out_fds[6];
+  ulong nfds = populate_allowed_fds( NULL, NULL, 6UL, out_fds );
+  FD_TEST( nfds>=5 && nfds<=6 );
   FD_TEST( out_fds[0]==STDERR_FILENO );
-  /* logfile fd is optional; the stake spill fd is always last */
-  FD_TEST( out_fds[ nfds-2UL ]==FD_ACCDB_FD_RW );
-  FD_TEST( out_fds[ nfds-1UL ]==FD_STAKE_DELEGATIONS_FD );
-  if( nfds==4 ) FD_TEST( out_fds[1]==fd_log_private_logfile_fd() );
+  /* logfile fd is optional; the spill fds are always last */
+  FD_TEST( out_fds[ nfds-4UL ]==FD_ACCDB_FD_RW );
+  FD_TEST( out_fds[ nfds-3UL ]==FD_STAKE_DELEGATIONS_FD );
+  FD_TEST( out_fds[ nfds-2UL ]==FD_VOTE_STAKES_FD );
+  FD_TEST( out_fds[ nfds-1UL ]==FD_TXNCACHE_FD );
+  if( nfds==6 ) FD_TEST( out_fds[1]==fd_log_private_logfile_fd() );
 
   struct sock_filter filter[ sock_filter_policy_fd_execle_tile_instr_cnt ];
   populate_allowed_seccomp( NULL, NULL, sock_filter_policy_fd_execle_tile_instr_cnt, filter );
@@ -1054,7 +1052,6 @@ FD_UNIT_TEST( execle_vote ) {
 
   fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, out_poh_meta->chunk );
   FD_TEST( out_txn->payload_sz==in_txn->txnp->payload_sz );
-  FD_TEST( fd_txn_is_simple_vote_transaction( TXN(out_txn), out_txn->payload ) );
   FD_TEST( env->execle->txn_out[0].err.is_committable );
   FD_TEST( !env->execle->txn_out[0].err.is_fees_only );
   FD_TEST( env->execle->txn_out[0].err.txn_err==FD_RUNTIME_TXN_ERR_INSTRUCTION_ERROR );
@@ -1096,7 +1093,6 @@ FD_UNIT_TEST( execle_bundle_vote_authorize ) {
 
   test_assert_bundle_out( env, 1UL, 2U );
   fd_txn_p_t const * out_txn = fd_chunk_to_laddr( env->execle->out_poh->mem, test_out_poh_meta( 0UL )->chunk );
-  FD_TEST( fd_txn_is_simple_vote_transaction( TXN(out_txn), out_txn->payload ) );
   FD_TEST( env->execle->txn_out[0].err.is_committable );
   FD_TEST( env->execle->txn_out[0].err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
   FD_TEST( out_txn->flags & FD_TXN_P_FLAGS_SANITIZE_SUCCESS );
@@ -1271,7 +1267,7 @@ FD_UNIT_TEST( execle_simple_fee_payer_fail_relaxed ) {
   FD_TEST( test_read_lamports( env, &data_acct )==data_acct_start );
   FD_TEST( !bank->f.txn_count       );
   FD_TEST( !bank->f.signature_count );
-  FD_TEST( fd_bank_cost_tracker_query( bank )->block_cost==0UL );
+  FD_TEST( fd_cost_tracker_store_peek( fd_bank_cost_tracker( bank ), bank->cost_tracker_fork_id )->block_cost==0UL );
   FD_TEST( out_txn->execle_cu.actual_consumed_cus==0U );
   FD_TEST( out_txn->execle_cu.rebated_cus==
            txn->pack_cu.non_execution_cus + txn->pack_cu.requested_exec_plus_acct_data_cus );
@@ -2139,7 +2135,7 @@ FD_UNIT_TEST( execle_cpi ) {
   fd_memcpy( programdata_state_data + PROGRAMDATA_METADATA_SIZE, test_bpf_program, test_bpf_program_sz );
 
   fd_rent_t rent_;
-  fd_rent_t const * rent = fd_sysvar_cache_rent_read( &bank->f.sysvar_cache, &rent_ );
+  fd_rent_t const * rent = fd_sysvar_rent_read( env->mini->runtime->accdb, bank->accdb_fork_id, &rent_ );
   FD_TEST( rent );
   ulong const old_len              = sizeof(programdata_state_data);
   ulong const new_len              = old_len + MINIMUM_EXTEND_PROGRAM_BYTES;

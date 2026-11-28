@@ -181,6 +181,11 @@
 #define FD_RDISP_UNSTAGED         ULONG_MAX
 #define FD_RDISP_MAX_ACCT_PER_TXN FD_TXN_ACCT_ADDR_MAX
 
+/* 62,500,000 CUs gets 3137 transactions with 64 writers and one with 34
+   writers for a total of 200,802.  Then we add 8k for inflation
+   rewards, 10 for sysvars, 4000 for vote accounts, and a bit of
+   padding. */
+#define FD_RDISP_MAX_WRITERS_PER_BLOCK 217354UL
 
 #define FD_RDISP_LTHASH_PSEUDO_TXN 0x80000000UL
 
@@ -188,8 +193,60 @@
    transaction internally.  Lower scores are better.  It should be close
    to 1 to maximize the scoring function's dynamic range, but small
    enough that when added to relevant sized integers, it is distinct
-   from the next integer. */
+   from the next integer.  That stops being true at 2^17, where
+   I+0.996f rounds to I+1 in float.  Pseudo-transactions can push a
+   block's integer parts (last_serializing, inserted_cnt) that high, so
+   fd_rdisp_score clamps the sum. */
 #define FD_RDISP_MAX_SCORE 0.996f
+
+/* FD_RDISP_PTXN_SCORE is the fractional score of every staged LtHash
+   pseudo-transaction.  It is above FD_RDISP_MAX_SCORE, so within a
+   serializing class every READY transaction is handed out before any
+   READY pseudo-transaction.  Pseudo-transactions are not ordered among
+   themselves.  fd_rdisp_score keeps the sum below integer_part+1 for
+   every integer part below 2^24.  From 2^14 the largest transaction
+   fraction and this constant round to the same float, and from 2^16 the
+   clamp sets in.  A block of a few thousand transactions and additions
+   stays well below 2^14. */
+#define FD_RDISP_PTXN_SCORE 0.997f
+
+/* FD_RDISP_READY_ACCT_EMA_MAX bounds the reference EMA of an account
+   that fd_rdisp_add_ready_pseudo_txn may hand out, which is to say an
+   account still worth speculating on once its writers have completed.
+   The EMA adds 0.005 per transaction referencing the account and decays
+   per transaction inserted, so an account referenced by one in ten
+   recent transactions sits near 0.1, one in twenty near 0.05.  An
+   account over the threshold is considered hot and likely written again
+   before the block ends.  The EMA is always less than 1.0, so we can
+   use a threshold of 1.0 to state a policy of speculating on every
+   account. */
+#define FD_RDISP_READY_ACCT_EMA_MAX (1.0f)
+
+/* fd_rdisp_score returns frac+integer_part as a float that is
+   >=integer_part and strictly <integer_part+1.  The integer part of a
+   score is how many completions the node waits for, so a sum that
+   rounded up to integer_part+1 would wait for one completion too many,
+   possibly one that never comes.  For a fraction of at most
+   FD_RDISP_MAX_SCORE the plain sum is below integer_part+1 until 2^17
+   and is returned bit for bit.  A sum that rounds up, which the
+   pseudo-transaction fraction does from 2^16, is replaced by the
+   largest float below integer_part+1.  Requires 0<=frac<1 and
+   integer_part<2^24. */
+FD_FN_CONST static inline float
+fd_rdisp_score( float frac,
+                uint  integer_part ) {
+  float s    = frac + (float)integer_part;
+  float next = (float)(integer_part+1U);
+  if( FD_UNLIKELY( s>=next ) ) {
+    /* next>=1.0f is a positive normal, so the float just below it is
+       one bit pattern down. */
+    union { float f; uint u; } t;
+    t.f = next;
+    t.u--;
+    s = t.f;
+  }
+  return s;
+}
 
 struct fd_rdisp;
 typedef struct fd_rdisp fd_rdisp_t;
@@ -214,9 +271,15 @@ FD_PROTOTYPES_BEGIN
    tracked at a time.  Depth must be at least 2 and cannot exceed
    FD_RDISP_MAX_DEPTH.  block_depth is the maximum number of blocks that
    this dispatcher can track.  block_depth must be at least 4 and cannot
-   exceed FD_RDISP_MAX_BLOCK_DEPTH. */
+   exceed FD_RDISP_MAX_BLOCK_DEPTH.  The account pool holds the
+   FD_RDISP_MAX_ACCT_PER_TXN accounts each of the depth transactions can
+   reference, plus acct_extra entries for the accounts a staging lane
+   keeps in its writable set past the life of their transactions.  See
+   fd_rdisp_add_pseudo_txn.  Pass 0 for acct_extra when the writable
+   sets are not used.  Returns 0 if the account pool would exceed the
+   index space of an account edge. */
 ulong fd_rdisp_align    ( void        );
-ulong fd_rdisp_footprint( ulong depth, ulong block_depth );
+ulong fd_rdisp_footprint( ulong depth, ulong block_depth, ulong acct_extra );
 
 
 /* fd_rdisp_new formats a region of memory that satisfies the required
@@ -233,6 +296,7 @@ void *
 fd_rdisp_new( void * mem,
               ulong  depth,
               ulong  block_depth,
+              ulong  acct_extra,
               ulong  seed );
 
 fd_rdisp_t *
@@ -344,9 +408,9 @@ fd_rdisp_abandon_block( fd_rdisp_t          * disp,
    must be schedule-ready and empty, that is, not containing any
    transactions in the PENDING, READY, or DISPATCHED states.
 
-   For both functions, any LtHash pseudo-transactions that have been
-   added to block are discarded, but information about which accounts
-   need addition tasks are carried over.  */
+   For both functions, every LtHash pseudo-transaction created for the
+   block must have completed, and information about which accounts need
+   addition tasks is carried over.  */
 
 int
 fd_rdisp_promote_block( fd_rdisp_t *          disp,
@@ -355,6 +419,16 @@ fd_rdisp_promote_block( fd_rdisp_t *          disp,
 int
 fd_rdisp_demote_block( fd_rdisp_t *          disp,
                        FD_RDISP_BLOCK_TAG_T  block );
+
+/* fd_rdisp_clear_writable_set forgets every account in the writable set
+   of the block's lane.  No addition pseudo-transaction will be created
+   for them and demotion registers none of them as unstaged writable
+   accounts.  Transactions added afterwards with a NULL new_writable
+   keep the set empty.  Returns 0 on success and -1 if the block is not
+   found, not staged, or not schedule-ready. */
+int
+fd_rdisp_clear_writable_set( fd_rdisp_t *          disp,
+                             FD_RDISP_BLOCK_TAG_T  block );
 
 
 /* fd_rdisp_rekey_block renames the block with tag old_tag so that it
@@ -532,30 +606,21 @@ fd_rdisp_pseudo_txn_to_addr( fd_rdisp_t const * disp,
    pseudo-txn that was created, but for most uses, this value is not
    very meaningful.
 
-   This function tries to create a pseudo-transaction that is READY if
-   it can.  Additionally, it will try to create a pseudo-transaction for
-   an account that is less likely to be written to again.  This means
-   when there are multiple account addresses that meet the criteria in
-   the first paragraph, which is returned is effectively arbitrary.
-   It's clear that other things being equal, creating a
-   pseudo-transaction that is READY is better than creating one that is
-   PENDING.  Similarly, it's clear that creating a pseudo-transaction
-   for an account that is less likely to be written is better than one
-   for an account more likely to be written again.  However, combining
-   them is slightly tricky.  The criteria we would like is that it's
-   better to create a pseudo-transaction for a PENDING account B than a
-   READY account A if it's likely another transaction that writes to
-   account A will arrive before we can complete the addition LtHash task
-   for A.  Implementing this requires estimating how long hashing takes
-   and a more precise estimate of when a transaction will be used again
-   than we have, so we ignore this.
+   Accounts are classified into two classes.  The first class of
+   accounts, whose every writer in the block has completed, and whose
+   reference EMA is under the threshold, come out first, last completed
+   first.  A pseudo-transaction for one of them is READY on creation,
+   barring an outstanding serializing transaction.  The second class of
+   accounts come out coldest first, by reference EMA, and their
+   pseudo-transactions are PENDING behind the writer still outstanding.
+   fd_rdisp_add_ready_pseudo_txn pops from the first class only.
 
-   Summing all that up: if you're catching or otherwise not at the tip
-   of the chain, just wait until the end of the block and call
+   Summing all that up: if you're catching up or otherwise not at the
+   tip of the chain, just wait until the end of the block and call
    add_all_pseudo_txn.  If you are at the tip of the chain, dispatch all
    READY transactions, then all the sigverify, PoH verify, and LtHash
    subtraction tasks first, since the results of those are definitely
-   needed.  If you're still idle, call add_pseudo_txn once, then
+   needed.  If you're still idle, call add_ready_pseudo_txn once, then
    get_next_ready once, and repeat.
 
    IMPORTANT: if insert_block is staged, add_pseudo_txn must be called
@@ -588,6 +653,25 @@ fd_rdisp_add_pseudo_txn( fd_rdisp_t          *  disp,
 void
 fd_rdisp_add_all_pseudo_txn( fd_rdisp_t          *  disp,
                              FD_RDISP_BLOCK_TAG_T   insert_block );
+
+/* fd_rdisp_add_ready_pseudo_txn is add_pseudo_txn restricted to the
+   accounts whose addition can be hashed now, meaning every writer of
+   the account in insert_block has completed and its reference EMA is
+   under the threshold of fd_rdisp_set_ready_acct_ema_max.  The
+   pseudo-transaction it creates is READY on creation, unless a
+   serializing transaction is still outstanding ahead of it.  Returns 0
+   if no account qualifies, or if insert_block is unstaged. */
+ulong
+fd_rdisp_add_ready_pseudo_txn( fd_rdisp_t          *  disp,
+                               FD_RDISP_BLOCK_TAG_T   insert_block );
+
+/* fd_rdisp_set_ready_acct_ema_max sets the reference EMA threshold of
+   fd_rdisp_add_ready_pseudo_txn, FD_RDISP_READY_ACCT_EMA_MAX by
+   default.  An account qualifies when its last writer completes under
+   the threshold in force at that moment, so a later change does not
+   reclassify accounts already in the set. */
+void
+fd_rdisp_set_ready_acct_ema_max( fd_rdisp_t * disp, float ema_max );
 
 
 /* fd_rdisp_add_writable and add_extra_pseudo_txn informs rdisp that the
@@ -639,12 +723,24 @@ ulong
 fd_rdisp_staging_lane_info( fd_rdisp_t           const * disp,
                             fd_rdisp_staging_lane_info_t out_sched[ static 4 ] );
 
+/* fd_rdisp_lane_writable_cnt returns the number of accounts in the
+   writable set of staging_lane, which must be in [0,4).
+
+   fd_rdisp_lane_ready_acct_cnt returns how many of them
+   fd_rdisp_add_ready_pseudo_txn would currently pick from. */
+ulong
+fd_rdisp_lane_writable_cnt( fd_rdisp_t * disp, ulong staging_lane );
+
+ulong
+fd_rdisp_lane_ready_acct_cnt( fd_rdisp_t * disp, ulong staging_lane );
+
 /* fd_rdisp_verify does some light verification and internal consistency
    checks of some internal data structures.  Aborts with an error
    message if anything fails verification.  disp is a pointer to a valid
    local join, and scratch is a pointer to a region of scratch memory
-   with at least depth*(FD_RDISP_MAX_ACCT_PER_TXN+1)+2 elements that
-   will be clobbered (its contents at the time of the function call are
+   with at least depth+depth*FD_RDISP_MAX_ACCT_PER_TXN+acct_extra+2
+   elements, one per transaction and pseudo-transaction slot, that will
+   be clobbered (its contents at the time of the function call are
    ignored). */
 void
 fd_rdisp_verify( fd_rdisp_t const * disp,

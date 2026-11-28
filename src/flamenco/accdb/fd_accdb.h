@@ -116,9 +116,9 @@ fd_accdb_join( void * shaccdb );
    external_epoch_slots[] pointer and defers partition reclamation
    accordingly, the same way it does for in-shmem joiner_epochs[].
 
-   Only fd_accdb_read_one_nocache, fd_accdb_exists, and
-   fd_accdb_lamports are supported on a readonly join; any other API is
-   undefined behavior. */
+   Only fd_accdb_read_one_nocache, fd_accdb_exists, fd_accdb_lamports,
+   and fd_accdb_data_len are supported on a readonly join; any other API
+   is undefined behavior. */
 
 fd_accdb_t *
 fd_accdb_join_readonly( void *             ljoin,
@@ -234,8 +234,10 @@ fd_accdb_fork_gen( fd_accdb_t const * accdb,
 
    Any competing sibling forks (and their entire subtrees) are removed.
    For accounts updated on the newly rooted fork, any older versions on
-   ancestor forks are tombstoned for later compaction.  After this call
-   the old root fork slot is freed and fork_id becomes the new root.
+   ancestor forks are tombstoned for later compaction.
+
+   Completion is asynchronous; use fd_accdb_cmd_pending to check it.
+   The old root fork slot is recycled after reader epochs drain.
 
    IMPORTANT: The caller must guarantee that all outstanding
    acquire/release pairs on every sibling of fork_id (and their entire
@@ -401,10 +403,11 @@ fd_accdb_acquire_b( fd_accdb_t *          accdb,
    bit set, the cache will write the changes back to the database.  The
    caller must guarantee that the accs being released were previously
    acquired and not yet released, and that the pubkeys in the accs
-   match the pubkeys of the acquired accounts.  The accs need not be
-   a specific set that was acquired together, although this is
-   recommended.  The fork that each acc refers to must still exist
-   (not yet purged or advanced past) at the time of release.  This
+   match the pubkeys of the acquired accounts.  Release the complete set
+   from one acquire on the same joiner; do not split or combine sets.
+   Use fd_accdb_release_ab for a two-phase acquire.  The fork that each
+   acc refers to must still exist (not yet purged or advanced past) at
+   the time of release.  This
    includes forks that would be implicitly purged by a concurrent
    advance_root on a sibling — the caller must ensure advance_root
    is not called until all releases on affected forks have completed.
@@ -477,11 +480,10 @@ fd_accdb_probe_pd_this_fork( fd_accdb_t *       accdb,
 /* fd_accdb_read_one_nocache reads one account at fork_id into
    caller-provided output buffers.  Suitable for processes that mmap the
    accdb data region read-only: it never mutates any cache line, index
-   entry, or record.  The only write it makes into accdb shmem is
-   publishing this joiner's epoch (to hold off compaction for the
-   duration of the read), and that is done through a separately-mmap'd
-   writable page aliasing the joiner's own epoch slot, not the read-only
-   region.
+   entry, or record.  It publishes this joiner's epoch to hold off
+   compaction for the duration of the read.  Read-only joiners publish
+   to a separate writable fseq supplied at join time and scanned via
+   external_epoch_slots.
 
    out_owner must point at a 32-byte buffer.  out_data must point at a
    buffer of at least FD_RUNTIME_ACC_SZ_MAX (10 MiB) bytes, the maximum
@@ -524,6 +526,15 @@ fd_accdb_lamports( fd_accdb_t *       accdb,
                    fd_accdb_fork_id_t fork_id,
                    uchar const *      pubkey );
 
+/* fd_accdb_data_len returns the data length of the account at fork_id,
+   or zero if the account does not exist.  Reads only metadata, not
+   account data. */
+
+ulong
+fd_accdb_data_len( fd_accdb_t *       accdb,
+                   fd_accdb_fork_id_t fork_id,
+                   uchar const *      pubkey );
+
 /* fd_accdb_reset reinitializes the accdb to the state immediately after
    fd_accdb_new.  All in-memory index state is cleared and all pool
    joins are re-established.  The caller is responsible for truncating
@@ -535,11 +546,14 @@ fd_accdb_lamports( fd_accdb_t *       accdb,
 void
 fd_accdb_reset( fd_accdb_t * accdb );
 
-/* Reserves one contiguous range in the layer-0 account log. */
+/* Reserves one contiguous range of sz bytes in the layer-0 account
+   log.  The last dead_tail_sz bytes are padding with no live record
+   and are counted as freed. */
 
 ulong
 fd_accdb_snapshot_reserve_write( fd_accdb_t * accdb,
-                                 ulong        sz );
+                                 ulong        sz,
+                                 ulong        dead_tail_sz );
 
 /* fd_accdb_snapshot_write_batch processes up to 8 accounts at once,
    using software prefetching to overlap hash chain memory latency with

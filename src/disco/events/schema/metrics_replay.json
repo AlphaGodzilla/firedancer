@@ -33,6 +33,14 @@
         "regime_duration_nanos": {
             "type": "Tuple",
             "description": "Tile wall time, by regime; regimes are exhaustive and groups Busy, Idle, Backpressure and Housekeeping partition it",
+            "aliases": {
+                "all":          ["caught_up_housekeeping", "processing_housekeeping", "backpressure_housekeeping", "caught_up_prefrag", "processing_prefrag", "backpressure_prefrag", "caught_up_postfrag", "processing_postfrag", "caught_up_sleeping", "backpressure_sleeping"],
+                "housekeeping": ["caught_up_housekeeping", "processing_housekeeping", "backpressure_housekeeping"],
+                "busy":         ["caught_up_prefrag", "processing_prefrag", "processing_postfrag"],
+                "idle":         ["caught_up_postfrag", "caught_up_sleeping"],
+                "backpressure": ["backpressure_prefrag", "backpressure_sleeping"],
+                "sleeping":     ["caught_up_sleeping", "backpressure_sleeping"]
+            },
             "fields": {
                 "caught_up_housekeeping":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Caught up + Housekeeping" },
                 "processing_housekeeping":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Processing + Housekeeping" },
@@ -48,7 +56,12 @@
         },
         "thread_duration_nanos": {
             "type": "Tuple",
-            "description": "Thread wall time since start, by scheduler state; Idle is the remainder, so parts sum to about the lifetime.  User, System and Interrupt have 10 ms resolution; Interrupt is 0 unless the tile is pinned",
+            "description": "Thread wall time since start, by scheduler state; Idle is the remainder, so parts sum to about the lifetime.  User, System and Interrupt have 10 ms resolution; Interrupt is 0 unless it is the only live tile pinned to its CPU",
+            "aliases": {
+                "all":       ["wait", "idle", "user", "system", "interrupt"],
+                "running":   ["user", "system"],
+                "preempted": ["wait", "interrupt"]
+            },
             "fields": {
                 "wait":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Wait (task was runnable but not scheduled)" },
                 "idle":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Idle (task was not runnable)" },
@@ -60,19 +73,22 @@
         "park_attempted": {
             "type": "Tuple",
             "description": "Times the tile tried to park while idle (efficient mode), by result",
+            "aliases": {
+                "all": ["ring", "deadline", "pending"]
+            },
             "fields": {
                 "ring":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Woken by a doorbell ring" },
                 "deadline": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Deadline or park cap lapsed" },
                 "pending":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Pre-park recheck found work, did not park" }
             }
         },
-        "device_irq":                              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Device IRQs on the tile's dedicated CPU, 0 for tiles not pinned" },
-        "tlb_shootdown":                           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. TLB shootdowns on the tile's dedicated CPU, 0 for tiles not pinned" },
-        "timer_irq":                               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Local timer interrupts (LOC) on the tile's dedicated CPU, 0 for tiles not pinned" },
-        "identity_balance_lamports":               { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Identity account balance at the optimistically confirmed slot" },
-        "active_stake_lamports":                   { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Our active stake at the optimistically confirmed slot" },
-        "cluster_active_stake_lamports":           { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Cluster active stake at the optimistically confirmed slot" },
-        "epoch_credits":                           { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "gauge: current value, do not sum over time. Our vote account epoch credits at the optimistically confirmed slot" },
+        "device_irq":                              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Device IRQs on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "tlb_shootdown":                           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. TLB shootdowns on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "timer_irq":                               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Local timer interrupts (LOC) on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "identity_balance_lamports":               { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Identity account balance at the optimistically confirmed slot, or the finalized slot under Alpenglow" },
+        "active_stake_lamports":                   { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Our active stake at the optimistically confirmed slot, or the finalized slot under Alpenglow" },
+        "cluster_active_stake_lamports":           { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Cluster active stake at the optimistically confirmed slot, or the finalized slot under Alpenglow" },
+        "epoch_credits":                           { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "gauge: current value, do not sum over time. Credits our vote account earned this epoch, as of the optimistically confirmed slot, or the finalized slot under Alpenglow, where they are lamport-denominated reward credits" },
         "is_vote_account_inadmissible":            { "type": "Bool",                                                           "description": "Whether our vote account's stake is not admitted: at the optimistically confirmed slot it fails the validator admission ticket filter (missing, below the V4 rent-exempt minimum, or not V4 with a BLS pubkey), or it passes but has not yet been admitted at an epoch boundary" },
         "last_rewarded_vote_slot":                 { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Latest slot for which our vote appears in a reward certificate, 0 if none observed (always 0 under Tower)" },
         "store_query_duration_nanos": {
@@ -115,7 +131,7 @@
         "reset_slot":                              { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Slot replay last reset to (Tower reset slot; under Alpenglow the newest replayed slot or parent-ready parent); can decrease" },
         "bank_capacity":                           { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Maximum number of banks we can have alive" },
         "bank_used":                               { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Banks we currently have alive" },
-        "reassembly_free":                         { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Free FEC sets in the reassembly queue" },
+        "reassembly_free":                         { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Free FEC sets in the reassembly queue, 0 under Alpenglow (no reassembly queue)", "deprecated": true },
         "last_reassembly_dequeued_slot":           { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Slot of the FEC set most recently dequeued from reassembly for replay, 0 if none" },
         "last_reassembly_dequeued_fec_index":      { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "FEC set index of the FEC set most recently dequeued from reassembly for replay; read with LastReassemblyDequeuedSlot" },
         "sched_active_bank_index":                 { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Bank pool index the replay scheduler is dispatching work for, ULONG_MAX if none" },
@@ -142,6 +158,9 @@
         "sched_block_added": {
             "type": "Tuple",
             "description": "Blocks added to the replay scheduler, by staging state",
+            "aliases": {
+                "all": ["staged", "unstaged", "dead"]
+            },
             "fields": {
                 "staged":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Added as staged" },
                 "unstaged": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Added as unstaged" },
@@ -156,20 +175,28 @@
         "sched_block_deactivated": {
             "type": "Tuple",
             "description": "Times the replay scheduler stopped dispatching a block, by reason",
+            "aliases": {
+                "all": ["no_child", "no_work", "abandoned", "minority_fork", "spec_yield", "spec_pool_full"]
+            },
             "fields": {
-                "no_child":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A block fully replayed and there was no child block available yet" },
-                "no_work":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A partially replayed block ran out of work to dispatch" },
-                "abandoned":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A block was abandoned, other than by minority fork pruning" },
-                "minority_fork": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A block was pruned for being on a minority fork (not also counted as Abandoned)" }
+                "no_child":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A block fully replayed and the block activated next, if any, was not its child" },
+                "no_work":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A partially replayed block ran out of work to dispatch" },
+                "abandoned":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A block was abandoned, other than by minority fork pruning" },
+                "minority_fork":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A block was pruned for being on a minority fork (not also counted as Abandoned)" },
+                "spec_yield":     { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A block that could only speculate on out-of-band lthash additions gave way to another lane head's real work" },
+                "spec_pool_full": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A partially replayed block owing out-of-band lthash additions had nothing to dispatch because the speculation pool had no free entry" }
             }
         },
-        "sched_lane_switched":                     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Times the replay scheduler switched the lane it is dispatching from" },
-        "sched_lane_promoted":                     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Times the replay scheduler promoted one or more blocks onto a staging lane" },
-        "sched_lane_demoted":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Times the replay scheduler demoted one or more blocks from a staging lane" },
+        "sched_lane_switched":                     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Times the replay scheduler activated a block on a different fork than the previously active block" },
+        "sched_lane_promoted":                     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Times the replay scheduler promoted a block onto a staging lane" },
+        "sched_lane_demoted":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Times the replay scheduler demoted a block from a staging lane" },
         "sched_fork_observed":                     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Forks the replay scheduler has observed" },
         "sched_txn_lut_resolve_attempted": {
             "type": "Tuple",
             "description": "Transactions with address lookup tables the replay scheduler tried to resolve, by result",
+            "aliases": {
+                "all": ["success", "failed"]
+            },
             "fields": {
                 "success": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Address lookup tables expanded successfully" },
                 "failed":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Address lookup table expansion failed" }
@@ -198,11 +225,15 @@
         "fec_poll_skipped": {
             "type": "Tuple",
             "description": "Replay loop iterations that processed no FEC set, by reason",
+            "aliases": {
+                "all": ["sched_full", "leader_freeze_wait", "bank_full", "lane_wait"]
+            },
             "fields": {
                 "sched_full":         { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The scheduler was full" },
-                "reassembly_empty":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The reassembly queue was empty" },
+                "reassembly_empty":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The reassembly queue was empty", "deprecated": true },
                 "leader_freeze_wait": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Waiting for PoH to end our leader block" },
-                "bank_full":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The bank pool was full" }
+                "bank_full":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "The bank pool was full" },
+                "lane_wait":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "A block's first FEC set waited for a staging lane" }
             }
         },
         "fec_parent_missing_dropped":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "FEC sets dropped because replay could not resolve the block's parent (Alpenglow), which was dropped on a dead lineage, evicted with its tracking slot reused, or rooted past" },
@@ -235,6 +266,9 @@
         "accdb_account_readonly_acquired": {
             "type": "Tuple",
             "description": "Readonly accounts acquired from the account database, by cache size class of the account's current data size",
+            "aliases": {
+                "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
+            },
             "fields": {
                 "le128_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "0-128 B" },
                 "le512_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "129-512 B" },
@@ -249,6 +283,9 @@
         "accdb_account_writable_acquired": {
             "type": "Tuple",
             "description": "Writable accounts acquired from the account database, by cache size class of the account's current data size",
+            "aliases": {
+                "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
+            },
             "fields": {
                 "le128_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "0-128 B" },
                 "le512_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "129-512 B" },
@@ -263,6 +300,9 @@
         "accdb_account_evicted": {
             "type": "Tuple",
             "description": "Accounts evicted from the account database cache to make space, by cache size class",
+            "aliases": {
+                "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
+            },
             "fields": {
                 "le128_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "0-128 B" },
                 "le512_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "129-512 B" },
@@ -277,6 +317,9 @@
         "accdb_account_new_committed": {
             "type": "Tuple",
             "description": "New account versions committed to the index, by destination cache size class",
+            "aliases": {
+                "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
+            },
             "fields": {
                 "le128_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "0-128 B" },
                 "le512_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "129-512 B" },
@@ -291,6 +334,9 @@
         "accdb_account_overwrite_committed": {
             "type": "Tuple",
             "description": "Account versions committed over an existing version of the same fork and generation, by destination cache size class",
+            "aliases": {
+                "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
+            },
             "fields": {
                 "le128_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "0-128 B" },
                 "le512_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "129-512 B" },
@@ -305,6 +351,9 @@
         "accdb_account_cache_missed": {
             "type": "Tuple",
             "description": "Accounts not found in the account database cache and read from disk, by cache size class",
+            "aliases": {
+                "all": ["le128_b", "le512_b", "le2_kib", "le8_kib", "le32_kib", "le128_kib", "le1_mib", "le10_mib"]
+            },
             "fields": {
                 "le128_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "0-128 B" },
                 "le512_b":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "129-512 B" },
@@ -328,23 +377,25 @@
         "fec_rooted_past_skipped":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Rotor FEC sets of a slot at or below the published root, or of a block whose parent is below it, skipped rather than dropped: no redelivery can replay them" },
         "leader_window_already_produced":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Leader windows given up because the cluster already produced one of their slots, eg. our own past slots replayed after a restart (Alpenglow)" },
         "leader_window_superseded":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Leader windows given up after votor sent them because certificates already let a later window start (Alpenglow)" },
-        "txncache_page_miss":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache lookups under the read lock that found their page not resident", "deprecated": true },
-        "txncache_page_spilled":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Dirty transaction cache pages written to the spill file on eviction", "deprecated": true },
-        "txncache_page_spill_read":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache pages read back from the spill file", "deprecated": true },
-        "txncache_frame_evicted":                  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache frames evicted to load another page", "deprecated": true },
-        "txncache_spill_duration_nanos":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time in transaction cache spill file reads and writes", "deprecated": true },
-        "txncache_page_used":                      { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Transaction cache logical pages in use, resident or spilled", "deprecated": true },
-        "txncache_page_capacity":                  { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Maximum transaction cache logical pages", "deprecated": true },
-        "txncache_frame_used":                     { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Transaction cache in-memory frames holding a page", "deprecated": true },
-        "txncache_frame_capacity":                 { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Transaction cache in-memory frames, from runtime.transaction_cache_size_mib", "deprecated": true },
-        "txncache_lock_read_wait_duration_nanos":  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time all tiles spent waiting to take the transaction cache shared lock", "deprecated": true },
-        "txncache_lock_write_wait_duration_nanos": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time all tiles spent waiting to take the transaction cache exclusive lock", "deprecated": true },
-        "sched_txn_promoted":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions the replay scheduler moved into a staging lane when it promoted their block", "deprecated": true },
-        "sched_block_inband_picked":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Blocks that fell back to in-band lthash because every demotion reservation was in use", "deprecated": true },
+        "txncache_page_miss":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache lookups under the read lock that found their page not resident" },
+        "txncache_page_spilled":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Dirty transaction cache pages written to the spill file on eviction" },
+        "txncache_page_spill_read":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache pages read back from the spill file" },
+        "txncache_frame_evicted":                  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transaction cache frames evicted to load another page" },
+        "txncache_spill_duration_nanos":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time in transaction cache spill file reads and writes" },
+        "txncache_page_used":                      { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Transaction cache logical pages in use, resident or spilled" },
+        "txncache_page_capacity":                  { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Maximum transaction cache logical pages" },
+        "txncache_frame_used":                     { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Transaction cache in-memory frames holding a page" },
+        "txncache_frame_capacity":                 { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Transaction cache in-memory frames, from runtime.transaction_cache_size_mib" },
+        "txncache_lock_read_wait_duration_nanos":  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time all tiles spent waiting to take the transaction cache shared lock" },
+        "txncache_lock_write_wait_duration_nanos": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time all tiles spent waiting to take the transaction cache exclusive lock" },
+        "sched_txn_promoted":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Transactions the replay scheduler moved into a staging lane when it promoted their block" },
+        "sched_block_inband_picked":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Blocks that fell back to in-band lthash because every demotion reservation was in use" },
         "sched_lthash_write_observed": {
             "type": "Tuple",
             "description": "Writes the replay scheduler saw for out-of-band lthash, by result",
-            "deprecated": true,
+            "aliases": {
+                "all": ["first_write", "coalesced"]
+            },
             "fields": {
                 "first_write": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "First write to the account since its last addition pseudo transaction, which makes the block owe it an addition" },
                 "coalesced":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Write to an account the block already owed an addition for" }
@@ -353,7 +404,9 @@
         "sched_lthash_write_observed_by_type": {
             "type": "Tuple",
             "description": "Writes the replay scheduler saw for out-of-band lthash, the same as SchedLthashWriteObserved, by type",
-            "deprecated": true,
+            "aliases": {
+                "all": ["parsed", "block_start", "late_lut", "demoted", "spec_given_up"]
+            },
             "fields": {
                 "parsed":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Declared writable accounts of parsed transactions, as handed to the dispatcher" },
                 "block_start":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Accounts registered by start-of-block processing" },
@@ -362,24 +415,26 @@
                 "spec_given_up": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Accounts re-registered when a speculative addition was given up" }
             }
         },
-        "sched_lthash_add_created":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash addition pseudo transactions the dispatcher handed back", "deprecated": true },
-        "sched_lthash_add_surfaced":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Addition pseudo transactions the dispatcher handed out as ready", "deprecated": true },
-        "sched_lthash_add_stale_surfaced":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Addition pseudo transactions surfaced after a later write made them stale, completed without hashing", "deprecated": true },
-        "sched_lthash_add_dispatched":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Additions handed to an exec tile", "deprecated": true },
-        "sched_lthash_add_stale_dropped":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Addition results dropped because a later write made them stale while on the tile", "deprecated": true },
-        "sched_lthash_add_applied":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Addition results added to a block's delta", "deprecated": true },
-        "sched_lthash_add_undone":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Applied additions subtracted back out after a later write", "deprecated": true },
-        "sched_lthash_spec_created":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Speculative additions created", "deprecated": true },
-        "sched_lthash_spec_applied":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Speculative additions applied; a subset of SchedLthashAddApplied", "deprecated": true },
-        "sched_lthash_spec_invalidated":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Speculative additions invalidated before they applied", "deprecated": true },
-        "sched_lthash_sub_owed":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Lane map entries inserted, each owing one out-of-band lthash subtraction", "deprecated": true },
-        "sched_lthash_sub_dispatched":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Subtractions handed to an exec tile", "deprecated": true },
-        "sched_lthash_sub_applied":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Subtraction results subtracted from a block's delta", "deprecated": true },
-        "sched_lthash_account_frozen":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts whose out-of-band lthash subtraction and addition are in the delta of a block whose end task completed", "deprecated": true },
+        "sched_lthash_add_created":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash addition pseudo transactions the dispatcher handed back" },
+        "sched_lthash_add_surfaced":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Addition pseudo transactions the dispatcher handed out as ready" },
+        "sched_lthash_add_stale_surfaced":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Addition pseudo transactions surfaced after a later write made them stale, completed without hashing" },
+        "sched_lthash_add_dispatched":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Additions handed to an exec tile" },
+        "sched_lthash_add_stale_dropped":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Addition results dropped because a later write made them stale while on the tile" },
+        "sched_lthash_add_applied":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Addition results added to a block's delta" },
+        "sched_lthash_add_undone":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Applied additions subtracted back out after a later write" },
+        "sched_lthash_spec_created":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Speculative additions created" },
+        "sched_lthash_spec_applied":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Speculative additions applied; a subset of SchedLthashAddApplied" },
+        "sched_lthash_spec_invalidated":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Speculative additions invalidated before they applied" },
+        "sched_lthash_sub_owed":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Lane map entries inserted, each owing one out-of-band lthash subtraction" },
+        "sched_lthash_sub_dispatched":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Subtractions handed to an exec tile" },
+        "sched_lthash_sub_applied":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Subtraction results subtracted from a block's delta" },
+        "sched_lthash_account_frozen":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts whose out-of-band lthash subtraction and addition are in the delta of a block whose end task completed" },
         "sched_lthash_work_dropped": {
             "type": "Tuple",
             "description": "Out-of-band lthash work discarded when a block was abandoned, demoted, or switched to in-band hashing, by type",
-            "deprecated": true,
+            "aliases": {
+                "all": ["add_owed", "add_pending", "add_applied", "sub_queued", "sub_applied", "add_held", "inband_add_owed", "inband_sub_queued"]
+            },
             "fields": {
                 "add_owed":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Additions owed by abandoned blocks, never created" },
                 "add_pending":       { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Pseudo transactions of abandoned blocks, never surfaced" },
@@ -394,14 +449,16 @@
         "sched_lthash_task_dispatched": {
             "type": "Tuple",
             "description": "Out-of-band lthash tasks handed to exec tiles, each a batch of the accounts SchedLthashSubDispatched and SchedLthashAddDispatched count, by type",
-            "deprecated": true,
+            "aliases": {
+                "all": ["sub", "add"]
+            },
             "fields": {
                 "sub": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Subtraction tasks, each a batch of accounts hashed on the parent fork" },
                 "add": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Addition tasks, each a batch of accounts hashed on the block's fork" }
             }
         },
-        "sched_lthash_batch_held":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash addition batches held because a transaction or standalone speculation surfaced behind them", "deprecated": true },
-        "sched_lthash_batch_idle_waited":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Dispatch polls that held an out-of-band lthash addition batch because too few exec tiles were idle", "deprecated": true },
+        "sched_lthash_batch_held":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Out-of-band lthash addition batches held because a transaction or standalone speculation surfaced behind them" },
+        "sched_lthash_batch_idle_waited":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Dispatch polls that held an out-of-band lthash addition batch because too few exec tiles were idle" },
         "stake_delegation_root_used":              { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Rooted stake delegations held in memory" },
         "stake_delegation_root_capacity":          { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Rooted stake delegations that fit in memory, from runtime.stake_delegation_cache_cnt" },
         "stake_delegation_root_disk_count":        { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Rooted stake delegations currently spilled to disk" },

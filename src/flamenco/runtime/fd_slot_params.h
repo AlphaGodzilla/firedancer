@@ -112,13 +112,15 @@ typedef struct fd_slot_params fd_slot_params_t;
   .vat_to_burn_per_epoch              = 1000000000UL,                             \
 })
 
+#define FD_SLOT_PARAMS_200MS_MAX_BLOCK_UNITS (30000000UL)
+
 /* https://github.com/anza-xyz/agave/blob/v4.2/runtime/src/slot_params.rs#L171-L181 */
 #define FD_SLOT_PARAMS_200MS ((fd_slot_params_t){                                 \
   .ns_per_slot                        = 200000000UL,                              \
   .ns_per_slot_adjusted               = 200000000UL-FD_TARGET_SLOT_ADJUSTMENT_NS, \
   .slots_per_year                     = 157784629.968,                            \
   .hashes_per_tick                    = 31250UL,                                  \
-  .max_block_units                    = 30000000UL,                               \
+  .max_block_units                    = FD_SLOT_PARAMS_200MS_MAX_BLOCK_UNITS,     \
   .max_writable_account_units         = 12000000UL,                               \
   .max_block_accounts_data_size_delta = 50000000UL,                               \
   .max_shred_idx                      = 16384UL,                                  \
@@ -168,6 +170,14 @@ ulong
 fd_slot_params_next_effective_slot( fd_slot_params_t const *    params,
                                     fd_features_t const *       features,
                                     fd_epoch_schedule_t const * epoch_schedule );
+
+/* https://github.com/anza-xyz/agave/blob/9bcf93e368b5fb52c21677ed8c7f0360eb93b5b7/runtime/src/slot_params.rs#L243-L269 */
+
+ulong
+fd_slot_params_next_transition( fd_features_t const *       features,
+                                fd_epoch_schedule_t const * epoch_schedule,
+                                ulong                       slot,
+                                ulong                       current_ns_per_slot );
 
 /* fd_slot_params_slot_range_duration_ns returns the duration in
    nanoseconds for the slot range [start_slot, end_slot),

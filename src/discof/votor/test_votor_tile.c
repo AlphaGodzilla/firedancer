@@ -836,11 +836,11 @@ test_votor_wfs_keyswitch_during_wait( void ) {
   FD_TEST( fd_pubkey_eq( &ctx.id_key, &new_id ) );
 
   /* Signing resumes without waiting for the supermajority. */
-  FD_TEST( ctx.halt_signing );
+  FD_TEST( ctx.keyswitch_state==FD_KEYSWITCH_STATE_COMPLETED );
   fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_UNHALT_PENDING );
   during_housekeeping( &ctx );
   FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_COMPLETED );
-  FD_TEST( !ctx.halt_signing );
+  FD_TEST( ctx.keyswitch_state==FD_KEYSWITCH_STATE_UNLOCKED );
 
   /* The queued event is still there, and drains once the wait ends. */
   FD_TEST( ag_pool_metrics( ctx.pool ).pool_events_cnt==1UL );
@@ -1151,7 +1151,7 @@ test_id_keyswitch( void ) {
   ctx.in_kind[ 1 ] = IN_KIND_REPLAY;
   FD_TEST( !before_frag( &ctx, 1UL, 6UL, REPLAY_SIG_SLOT_COMPLETED ) );
   during_housekeeping( &ctx );
-  FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_SWITCH_PENDING && !ctx.halt_signing );
+  FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_SWITCH_PENDING && ctx.keyswitch_state==FD_KEYSWITCH_STATE_UNLOCKED );
   FD_TEST( !before_frag( &ctx, 0UL, 0UL, net_sig ) );
   FD_TEST( before_frag( &ctx, 1UL, 7UL, REPLAY_SIG_ROOT_ADVANCED ) );
 
@@ -1238,7 +1238,7 @@ test_id_keyswitch( void ) {
   FD_TEST( !fstatat( ctx.vote_history_fd_dir, new_swp, &st, 0 ) && st.st_size==4L );
   FD_TEST( !fstatat( ctx.vote_history_fd_dir, new_bak, &st, 0 ) && st.st_size==4L );
   FD_TEST( !faccessat( ctx.vote_history_fd_dir, old_swp, F_OK, 0 ) );
-  FD_TEST( fd_pubkey_eq( &ctx.id_key_bak, &old_id ) && ctx.vote_history_pending && ctx.highest_vote_or_lead_slot>=3UL );
+  FD_TEST( fd_pubkey_eq( &ctx.id_key_bak, &old_id ) && ctx.keyswitch_state==FD_KEYSWITCH_STATE_COMPLETED && ctx.highest_vote_or_lead_slot>=3UL );
   char const * files[] = { old_bak, old_swp, new_swp, new_bak };
   for( ulong i=0UL; i<4UL; i++ ) FD_TEST( !unlinkat( ctx.vote_history_fd_dir, files[ i ], 0 ) );
   FD_TEST( !close( ctx.vote_history_fd_swp ) && !close( ctx.vote_history_fd ) && !close( ctx.vote_history_fd_bak ) );
@@ -1312,6 +1312,7 @@ test_id_keyswitch( void ) {
   static uchar epoch_msg_mem[ FD_EPOCH_INFO_MSG_HEADER_SZ+sizeof(fd_vote_stake_weight_t) ] __attribute__((aligned(8)));
   fd_epoch_info_msg_t * epoch_msg = fd_type_pun( epoch_msg_mem );
   *epoch_msg = (fd_epoch_info_msg_t){ .epoch = 1UL, .staked_vote_cnt = 1UL, .start_slot = 64UL, .slot_cnt = 64UL, .ns_per_slot = 400000000UL };
+  epoch_msg->features.geo_aware_leader_schedule = FD_FEATURE_DISABLED;
   fd_vote_stake_weight_t * epoch_weight = fd_epoch_info_msg_stake_weights( epoch_msg );
   *epoch_weight = (fd_vote_stake_weight_t){ .vote_key = new_id, .id_key = new_id, .stake = 10UL }; /* the new identity still leads every slot */
   memcpy( epoch_weight->bls_key, epoch_info->validators[1].bls_key, sizeof(ag_bls_key_t) );
@@ -1387,7 +1388,6 @@ static uchar          peers_mem        [ 1UL<<20 ] __attribute__((aligned(128)))
 static uchar          contact_infos_mem[ 1UL<<22 ] __attribute__((aligned(128)));
 static uchar          reconn_prq_mem   [ 1UL<<19 ] __attribute__((aligned(128)));
 static uchar          quic_mem         [ 1UL<<24 ] __attribute__((aligned(FD_QUIC_ALIGN)));
-static uchar          pool_mem         [ (AG_SLOTS_PER_WINDOW+AG_REWARD_SLOT_DELTA)*(sizeof(ag_slot_state_t)+AG_VAT_MAX*AG_SLOT_VOTE_SIG_MAX*sizeof(fd_bls_sig_ele_t)+(AG_VAT_MAX+AG_NOTAR_FALLBACK_HASH_MAX)*(sizeof(ag_vote_stake_ele_t)+sizeof(ulong))+1024UL)+(4UL<<20) ] __attribute__((aligned(128)));
 
 static peer_t *
 test_peer( fd_votor_tile_t * ctx,
@@ -1439,8 +1439,8 @@ test_ctx_new( fd_votor_tile_t * ctx,
   ctx->contact_infos = contact_infos_join( contact_infos_new( contact_infos_mem, CONTACT_INFOS_LG_SLOT_CNT, 42UL ) );
   FD_TEST( reconn_prq_footprint( RECONN_MAX )<=sizeof(reconn_prq_mem) );
   ctx->reconn_prq    = reconn_prq_join( reconn_prq_new( reconn_prq_mem, RECONN_MAX ) );
-  FD_TEST( ag_pool_footprint( AG_SLOTS_PER_WINDOW+AG_REWARD_SLOT_DELTA, QUIC_DGRAM_BURST )<=sizeof(pool_mem) );
-  ctx->pool          = ag_pool_join( ag_pool_new( pool_mem, AG_SLOTS_PER_WINDOW+AG_REWARD_SLOT_DELTA, QUIC_DGRAM_BURST, 42UL ) );
+  FD_TEST( ag_pool_footprint( AG_SLOTS_PER_WINDOW+AG_REWARD_SLOT_DELTA, QUIC_DGRAM_BURST )<=sizeof(pool_scratch) );
+  ctx->pool          = ag_pool_join( ag_pool_new( pool_scratch, AG_SLOTS_PER_WINDOW+AG_REWARD_SLOT_DELTA, QUIC_DGRAM_BURST, 42UL ) );
   FD_TEST( ctx->peers && ctx->contact_infos && ctx->reconn_prq && ctx->pool );
   ag_pool_from_genesis( ctx->pool, &(ag_block_id_t){ .slot = 0UL } );
   fd_clock_tile_init( ctx->clock );
@@ -1561,6 +1561,21 @@ test_server_conn_slots( void ) {
     conn[ i ]->state  = FD_QUIC_CONN_STATE_ACTIVE;
     conn[ i ]->tls_hs = &hs;
   }
+
+  /* Before epoch information arrives an unknown peer is kept.  Once
+     admission is known, reject it with the protocol's close code. */
+  memset( hs.hs.srv.client_pubkey, 0xff, 32UL );
+  ctx.curr_epoch_info = NULL;
+  quic_server_conn_new( conn[ 2 ], &ctx );
+  FD_TEST( conn[ 2 ]->state==FD_QUIC_CONN_STATE_ACTIVE && fd_quic_conn_get_context( conn[ 2 ] ) );
+  quic_server_conn_final( conn[ 2 ], &ctx );
+  ctx.curr_epoch_info = &epoch_info_mem;
+  quic_server_conn_new( conn[ 2 ], &ctx );
+  FD_TEST( conn[ 2 ]->state==FD_QUIC_CONN_STATE_CLOSE_PENDING && !fd_quic_conn_get_context( conn[ 2 ] ) );
+  FD_TEST( conn[ 2 ]->app_reason==QUIC_CLOSE_CODE_NOT_ADMITTED );
+  FD_TEST( !peer->rx_conn[ 0 ] && !peer->rx_conn[ 1 ] );
+  conn[ 2 ]->state = FD_QUIC_CONN_STATE_ACTIVE;
+  memcpy( hs.hs.srv.client_pubkey, peer->id_key.uc, 32UL );
 
   quic_server_conn_new( conn[ 0 ], &ctx );
   quic_server_conn_new( conn[ 1 ], &ctx );
@@ -1739,6 +1754,45 @@ test_gossip_before_stake( void ) {
   FD_TEST( other->tx_conn );
 
   test_ctx_delete( &ctx );
+}
+
+/* A tile ranked 0 in a three-voter epoch with consensus up at slot 0,
+   failover on, booted under its own key, for the history tests. */
+
+static ag_epoch_info_t *
+hist_setup( fd_votor_tile_t * ctx ) {
+  memset( ctx, 0, sizeof(fd_votor_tile_t) );
+  ctx->vote_history_fd_dir = -1;
+  ctx->id_keyswitch        = fd_keyswitch_join( fd_keyswitch_new( id_keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
+  FD_TEST( ctx->id_keyswitch );
+  fd_vote_stake_weight_t stakes[ TEST_VOTER_MAX ];
+  build_stakes( stakes, 3UL, 10UL );
+  ag_epoch_info_t * epoch_info = rank_voters( &epoch_info_mem, stakes, 3UL, NULL, NULL );
+  memcpy( ctx->id_key.uc, epoch_info->validators[0].id_key, sizeof(fd_pubkey_t) );
+  ctx->curr_epoch_info          = epoch_info;
+  ctx->failover_enabled         = 1;
+  ctx->hist_out_idx             = ULONG_MAX;
+  ctx->failov_out_idx           = ULONG_MAX;
+  ctx->last_leader_slot         = ULONG_MAX;
+  ctx->adopted_last_leader_slot = ULONG_MAX;
+  ctx->last_vote_slot           = ULONG_MAX;
+  ctx->highest_unsent_slot      = ULONG_MAX;
+  ctx->adopted_tip              = ULONG_MAX;
+  ctx->root_slot                = ULONG_MAX;
+
+  ctx->pool  = test_pool( epoch_info, 0UL );
+  ctx->votor = ag_votor_join( ag_votor_new( votor_scratch, 64UL, 42UL ) );
+  FD_TEST( ctx->votor );
+  ag_votor_init         ( ctx->votor, &(ag_block_id_t){ .slot = 0UL }, 0L, 400000000L, (ushort)1, capture_sign_bls, NULL );
+  ag_votor_advance_epoch( ctx->votor, 400000000L, 0UL, 0UL, epoch_info->validators[0].bls_key );
+  ctx->init = 1;
+  return epoch_info;
+}
+
+static void
+hist_teardown( fd_votor_tile_t * ctx ) {
+  ag_votor_delete( ag_votor_leave( ctx->votor ) );
+  ag_pool_delete( ag_pool_leave( ctx->pool ) );
 }
 
 /* after_credit connects queued peers once due and leaves the rest,
@@ -2618,6 +2672,408 @@ test_reward_certs( void ) {
   FD_LOG_NOTICE(( "pass: test_reward_certs" ));
 }
 
+/* Test that an adopted history raises the leader floor, and a lower one
+   leaves it alone. */
+
+static void
+test_history_raises_the_leader_floor( void ) {
+  static fd_votor_tile_t ctx;
+  hist_setup( &ctx );
+
+  ag_hist_t hist = { .anchor = 0UL, .last_leader_slot = 12UL, .vote_bound = 17UL, .rec_cnt = 1UL };
+  hist.rec[ 0 ].slot  = 1UL;
+  hist.rec[ 0 ].flags = AG_HIST_FLAG_VOTED;
+  uchar req[ AG_HIST_SER_MAX ];
+  ulong req_sz;
+  FD_TEST( !ag_hist_ser( &hist, req, sizeof(req), &req_sz ) );
+  fd_votor_adopt_result_t result = failover_adopt_hist( &ctx, &ctx.id_key, req, req_sz );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_slot==1UL && result.vote_bound==17UL );
+  FD_TEST( ag_votor_get_vote_bound( ctx.votor )==17UL );
+  FD_TEST( ctx.adopted_last_leader_slot==ag_first_slot_in_window( 17UL ) );
+  FD_TEST( leader_floor( &ctx )==ag_first_slot_in_window( 17UL ) );
+
+  hist.last_leader_slot = 4UL;
+  hist.vote_bound       = 6UL;
+  FD_TEST( !ag_hist_ser( &hist, req, sizeof(req), &req_sz ) );
+  result = failover_adopt_hist( &ctx, &ctx.id_key, req, req_sz );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==17UL );
+  FD_TEST( ctx.adopted_last_leader_slot==ag_first_slot_in_window( 17UL ) );
+
+  uchar empty[ FD_VOTOR_ADOPT_EMPTY_SZ ];
+  FD_STORE( ulong, empty, 2UL );
+  result = failover_adopt_hist( &ctx, &ctx.id_key, empty, sizeof(empty) );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS && result.vote_bound==17UL );
+  FD_TEST( ctx.adopted_last_leader_slot==ag_first_slot_in_window( 17UL ) );
+
+  /* A history older than the votes this machine sent as that identity
+     is rejected, one for another identity is not. */
+  ctx.last_vote_slot = 3UL;
+  ctx.last_vote_key  = ctx.id_key;
+  result = failover_adopt_hist( &ctx, &ctx.id_key, req, req_sz );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_ERR_STALE );
+  fd_pubkey_t other; fd_memset( other.uc, 0x77, 32UL );
+  result = failover_adopt_hist( &ctx, &other, req, req_sz );
+  FD_TEST( result.result==FD_VOTOR_ADOPT_SUCCESS );
+
+  hist_teardown( &ctx );
+}
+
+/* Test that the votor behaves as usual when the failover links are
+   absent. */
+
+static void
+test_failover_off( void ) {
+  static fd_votor_tile_t ctx;
+  static fd_topo_t       topo[1];
+  static fd_topo_tile_t  tile[1];
+  static auth_vtr_t      auth_vtr_mem[ 1UL<<AUTH_VTR_LG_SLOT_CNT ];
+  static uchar           peers_mem[ 1UL<<20 ] __attribute__((aligned(128)));
+  static uchar           mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
+  static fd_keyswitch_t  av_keyswitch_mem[1];
+  static fd_aio_t        aio_mem[1];
+  memset( &ctx, 0, sizeof(fd_votor_tile_t) );
+  memset( topo, 0, sizeof(fd_topo_t)       );
+  memset( tile, 0, sizeof(fd_topo_tile_t)  );
+
+  fd_vote_stake_weight_t stakes[ TEST_VOTER_MAX ];
+  build_stakes( stakes, 3UL, 10UL );
+  ag_epoch_info_t * epoch_info = rank_voters( &epoch_info_mem, stakes, 3UL, NULL, NULL );
+  memcpy( ctx.id_key.uc, epoch_info->validators[0].id_key, sizeof(fd_pubkey_t) );
+  failover_init( &ctx, topo, tile );
+  FD_TEST( !ctx.failover_enabled && ctx.vote_authority );
+  FD_TEST( ctx.hist_out_idx==ULONG_MAX && ctx.failov_out_idx==ULONG_MAX );
+
+  ag_bls_key_t bls_key; memcpy( bls_key, epoch_info->validators[0].bls_key, sizeof(ag_bls_key_t) );
+  init_keys( &ctx, auth_vtr_mem, &bls_key, 1UL );
+  ctx.curr_epoch_info  = epoch_info;
+  ctx.next_epoch_slot  = ULONG_MAX;
+  ctx.next_leader_slot = ULONG_MAX;
+  ctx.pool  = test_pool( epoch_info, 0UL );
+  ctx.votor = ag_votor_join( ag_votor_new( votor_scratch, 64UL, 42UL ) );
+  FD_TEST( ctx.votor );
+  ag_votor_init         ( ctx.votor, &(ag_block_id_t){ .slot = 0UL }, 0L, 400000000L, (ushort)1, capture_sign_bls, NULL );
+  ag_votor_advance_epoch( ctx.votor, 400000000L, 0UL, 0UL, NULL ); /* no key until update_own_bls_key picks ours */
+  update_own_rank( &ctx );
+  update_own_bls_key( &ctx );
+  ctx.init = 1;
+
+  /* We lead every slot of epoch 0. */
+
+  ctx.mleaders   = fd_multi_epoch_leaders_join( fd_multi_epoch_leaders_new( mleaders_mem ) );
+  ctx.peers      = peers_join( peers_new( peers_mem, PEERS_LG_SLOT_CNT, 42UL ) );
+  ctx.reconn_prq = reconn_prq_join( reconn_prq_new( reconn_prq_mem, RECONN_MAX ) );
+  FD_TEST( ctx.mleaders && ctx.peers && ctx.reconn_prq );
+  static uchar stake_msg_mem[ FD_STAKE_CI_STAKE_MSG_HEADER_SZ+FD_STAKE_CI_STAKE_MSG_RECORD_SZ ] __attribute__((aligned(8)));
+  fd_stake_weight_msg_t * stake_msg = fd_type_pun( stake_msg_mem );
+  *stake_msg = (fd_stake_weight_msg_t){ .epoch = 0UL, .staked_vote_cnt = 1UL, .start_slot = 0UL, .slot_cnt = 64UL };
+  *(fd_vote_stake_weight_t *)fd_type_pun( stake_msg+1 ) = (fd_vote_stake_weight_t){ .vote_key = ctx.id_key, .id_key = ctx.id_key, .stake = 10UL };
+  fd_multi_epoch_leaders_stake_msg_init( ctx.mleaders, stake_msg );
+  fd_multi_epoch_leaders_stake_msg_fini( ctx.mleaders );
+  fd_aio_t * aio = fd_aio_join( fd_aio_new( aio_mem, NULL, drop_aio_send ) );
+  ctx.quic_client = test_quic( quic_client_scratch, sizeof(quic_client_scratch), FD_QUIC_ROLE_CLIENT, &ctx, aio );
+  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, aio );
+  ctx.auth_vtr_keyswitch = fd_keyswitch_join( fd_keyswitch_new( av_keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
+  ctx.id_keyswitch       = fd_keyswitch_join( fd_keyswitch_new( id_keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
+  FD_TEST( ctx.auth_vtr_keyswitch && ctx.id_keyswitch );
+  fd_clock_tile_init( ctx.clock );
+  ctx.vote_history_fd_dir = -1;
+  for( ulong i=0UL; i<REWARD_VOTE_MAX; i++ ) ctx.reward_votes[ i ].slot = ULONG_MAX;
+
+  /* A completed slot gets our notar, and the failover state stays where
+     failover_init put it. */
+
+  static fd_replay_message_t replay;
+  memset( &replay, 0, sizeof(replay) );
+  replay.slot_completed.slot        = 1UL;
+  replay.slot_completed.root_slot   = 0UL;
+  replay.slot_completed.parent_slot = 0UL;
+  memset( replay.slot_completed.block_id.uc, 1, sizeof(fd_hash_t) );
+  handle_replay( &ctx, REPLAY_SIG_SLOT_COMPLETED, &replay );
+  FD_TEST( !ctx.highest_completed_slot && ctx.root_slot==ULONG_MAX );
+  FD_TEST( ag_votor_metrics( ctx.votor ).vote_events_cnt==1UL );
+
+  /* With no epoch info for its slot the notar is not sent, and the slot
+     keeps its notar mark. */
+
+  ctx.curr_epoch_info = NULL;
+  int poll_in     = 1;
+  int charge_busy = 0;
+  after_credit( &ctx, NULL, &poll_in, &charge_busy );
+  ctx.curr_epoch_info = epoch_info;
+  FD_TEST( !ag_votor_metrics( ctx.votor ).vote_events_cnt );
+  static ag_hist_t hist;
+  ag_votor_hist_export( ctx.votor, ULONG_MAX, &hist );
+  ulong rec_idx = ULONG_MAX;
+  for( ulong i=0UL; i<hist.rec_cnt; i++ ) if( hist.rec[ i ].slot==1UL ) rec_idx = i;
+  FD_TEST( rec_idx!=ULONG_MAX );
+  FD_TEST( ( hist.rec[ rec_idx ].flags & AG_HIST_FLAG_VOTED_NOTAR ) && !( hist.rec[ rec_idx ].flags & AG_HIST_FLAG_BAD_WINDOW ) );
+  FD_TEST( ag_votor_get_vote_bound( ctx.votor )==ULONG_MAX );
+
+  /* A switch leads from the next window, the leader floor is not
+     consulted and the vote authority stays. */
+
+  ctx.last_leader_slot          = 40UL; /* a floor would move the leader slot past 40 */
+  ctx.highest_parent_ready_slot = 4UL;
+  memcpy( ctx.id_keyswitch->bytes, ctx.id_key.uc, sizeof(fd_pubkey_t) );
+  ctx.id_keyswitch->result = 77UL;
+  fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
+  during_housekeeping( &ctx );
+  FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_COMPLETED );
+  FD_TEST( ctx.next_leader_slot==8UL && ctx.vote_authority );
+  FD_TEST( ctx.id_keyswitch->result==77UL );
+
+  fd_quic_delete( fd_quic_leave( fd_quic_fini( ctx.quic_client ) ) );
+  fd_quic_delete( fd_quic_leave( fd_quic_fini( ctx.quic_server ) ) );
+  reconn_prq_delete( reconn_prq_leave( ctx.reconn_prq ) );
+  hist_teardown( &ctx );
+}
+
+/* Test that with failover a failover identity switch starts voting only
+   after adoption, and that set-identity votes as on main, to any key. */
+
+static void
+operator_switch( int    operator,
+                 ulong  new_rank,
+                 int    expect_votes ) {
+  static fd_votor_tile_t ctx;
+  static auth_vtr_t      auth_vtr_mem[ 1UL<<AUTH_VTR_LG_SLOT_CNT ];
+  ag_epoch_info_t * epoch_info = hist_setup( &ctx );
+  ag_bls_key_t bls_key; memcpy( bls_key, epoch_info->validators[ new_rank ].bls_key, sizeof(ag_bls_key_t) );
+  init_keys( &ctx, auth_vtr_mem, &bls_key, 1UL ); /* the new identity's key, as the resume loads it */
+  ctx.id_keyswitch = fd_keyswitch_join( fd_keyswitch_new( id_keyswitch_mem, FD_KEYSWITCH_STATE_SWITCH_PENDING ) );
+  FD_TEST( ctx.id_keyswitch );
+  ctx.id_keyswitch->failover = (ulong)!operator;
+  ctx.hist_seq               = 77UL;
+
+  memcpy( ctx.id_key.uc, epoch_info->validators[ new_rank ].id_key, sizeof(fd_pubkey_t) );
+  failover_switched( &ctx );
+  FD_TEST( ctx.vote_authority==expect_votes && !ctx.failover_hist_adopted );
+  FD_TEST( ctx.id_keyswitch->result==77UL );
+  update_own_rank( &ctx );
+  update_own_bls_key( &ctx );
+
+  ag_block_info_t block = {0};
+  memset( block.hash, 1, sizeof(ag_block_hash_t) );
+  ag_votor_process_replay( ctx.votor, 1UL, &block );
+  ag_vote_t vote;
+  uchar     reason;
+  FD_TEST( ag_votor_poll_vote( ctx.votor, &vote, &reason )==expect_votes );
+  if( expect_votes ) FD_TEST( ag_vote_rank( &vote )==new_rank );
+
+  hist_teardown( &ctx );
+}
+
+/* With failover on, the end of the switch applies the failover rule and
+   leaves the history watermark for the admin tile. */
+
+static void
+test_switch_runs_the_failover_rule( void ) {
+  static fd_votor_tile_t ctx;
+  static auth_vtr_t      auth_vtr_mem[ 1UL<<AUTH_VTR_LG_SLOT_CNT ];
+  static uchar           peers_mem[ 1UL<<20 ] __attribute__((aligned(128)));
+  static uchar           mleaders_mem[ FD_MULTI_EPOCH_LEADERS_FOOTPRINT ] __attribute__((aligned(FD_MULTI_EPOCH_LEADERS_ALIGN)));
+  static fd_keyswitch_t  av_keyswitch_mem[1];
+  static fd_aio_t        aio_mem[1];
+  ag_epoch_info_t * epoch_info = hist_setup( &ctx );
+  ag_bls_key_t bls_key; memcpy( bls_key, epoch_info->validators[0].bls_key, sizeof(ag_bls_key_t) );
+  init_keys( &ctx, auth_vtr_mem, &bls_key, 1UL );
+  ctx.vote_authority = 1;
+  ctx.hist_seq       = 77UL;
+  ctx.mleaders = fd_multi_epoch_leaders_join( fd_multi_epoch_leaders_new( mleaders_mem ) );
+  ctx.peers    = peers_join( peers_new( peers_mem, PEERS_LG_SLOT_CNT, 42UL ) );
+  FD_TEST( ctx.mleaders && ctx.peers );
+  fd_aio_t * aio = fd_aio_join( fd_aio_new( aio_mem, NULL, drop_aio_send ) );
+  ctx.quic_client = test_quic( quic_client_scratch, sizeof(quic_client_scratch), FD_QUIC_ROLE_CLIENT, &ctx, aio );
+  ctx.quic_server = test_quic( quic_server_scratch, sizeof(quic_server_scratch), FD_QUIC_ROLE_SERVER, &ctx, aio );
+  ctx.auth_vtr_keyswitch = fd_keyswitch_join( fd_keyswitch_new( av_keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
+  ctx.id_keyswitch       = fd_keyswitch_join( fd_keyswitch_new( id_keyswitch_mem, FD_KEYSWITCH_STATE_UNLOCKED ) );
+  FD_TEST( ctx.auth_vtr_keyswitch && ctx.id_keyswitch );
+  fd_clock_tile_init( ctx.clock );
+
+  /* A failover switch back to the key we booted under, as a demotion
+     to the junk key, no adoption. */
+  memcpy( ctx.id_keyswitch->bytes, ctx.id_key.uc, sizeof(fd_pubkey_t) );
+  ctx.id_keyswitch->failover = 1UL;
+  fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
+  during_housekeeping( &ctx );
+  FD_TEST( ctx.id_keyswitch->state==FD_KEYSWITCH_STATE_COMPLETED );
+  FD_TEST( !ctx.vote_authority && ctx.id_keyswitch->result==77UL );
+
+  hist_teardown( &ctx );
+}
+
+static void
+test_operator_switch_votes( void ) {
+  operator_switch( 0, 1UL, 0 ); /* staked, no adoption */
+  operator_switch( 1, 1UL, 1 ); /* staked, by set-identity */
+  operator_switch( 1, 0UL, 1 ); /* back to the boot key, by set-identity */
+}
+
+/* Test that an adoption is rejected while this machine votes as an
+   identity failover handed it and taken once it stands by again. */
+
+static void
+test_adopt_refused_while_voting( void ) {
+  static fd_votor_tile_t ctx;
+  hist_setup( &ctx );
+  ctx.vote_authority        = 1;
+  ctx.installed_by_failover = 1;
+
+  static uchar          reply_mem[ 512 ] __attribute__((aligned(FD_CHUNK_SZ)));
+  static fd_frag_meta_t mcache[ 8 ];
+  fd_frag_meta_t * mcaches[] = { mcache };
+  ulong seqs[] = { 0UL }, depths[] = { 8UL };
+  ulong cr_avail = 64UL, min_cr_avail = 64UL;
+  int   reliable = 0;
+  fd_stem_context_t stem[ 1 ] = {{
+    .mcaches=mcaches, .seqs=seqs, .depths=depths,
+    .cr_avail=&cr_avail, .min_cr_avail=&min_cr_avail,
+    .cr_decrement_amount=1UL, .out_reliable=&reliable
+  }};
+  ctx.failov_out_idx    = 0UL;
+  ctx.failov_out_mem    = reply_mem;
+  ctx.failov_out_chunk0 = 0UL;
+  ctx.failov_out_wmark  = 4UL;
+  ctx.failov_out_chunk  = 0UL;
+  ctx.in_kind[ 0 ]      = IN_KIND_FAILOV;
+  fd_memcpy( ctx.adopt_req, ctx.id_key.uc, FD_VOTOR_ADOPT_REQ_HDR_SZ );
+  FD_STORE( ulong, ctx.adopt_req+FD_VOTOR_ADOPT_REQ_HDR_SZ, 9UL ); /* empty history, no vote at or below slot 9 */
+  ctx.adopt_req_sz = FD_VOTOR_ADOPT_REQ_HDR_SZ+FD_VOTOR_ADOPT_EMPTY_SZ;
+
+  after_frag( &ctx, 0UL, 0UL, 901UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
+  fd_votor_adopt_result_t const * reply = fd_chunk_to_laddr_const( reply_mem, mcache[0].chunk );
+  FD_TEST( seqs[0]==1UL && mcache[0].sig==901UL );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !ctx.failover_hist_adopted );
+  FD_TEST( ag_votor_get_vote_bound( ctx.votor )==ULONG_MAX );
+
+  /* An identity the operator installed that is ranked is refused the
+     same way: adopting would unrank it. */
+  ctx.installed_by_failover = 0;
+  FD_STORE( ulong, ctx.adopt_req+FD_VOTOR_ADOPT_REQ_HDR_SZ, 9UL );
+  ctx.adopt_req_sz = FD_VOTOR_ADOPT_REQ_HDR_SZ+FD_VOTOR_ADOPT_EMPTY_SZ;
+  after_frag( &ctx, 0UL, 1UL, 904UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
+  reply = fd_chunk_to_laddr_const( reply_mem, mcache[1].chunk );
+  FD_TEST( seqs[0]==2UL && mcache[1].sig==904UL );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !ctx.failover_hist_adopted && ctx.vote_authority );
+  FD_TEST( ag_votor_get_vote_bound( ctx.votor )==ULONG_MAX );
+  /* And one is refused while an identity switch is in progress. */
+  ctx.vote_authority  = 0;
+  ctx.keyswitch_state = FD_KEYSWITCH_STATE_SWITCH_PENDING;
+  after_frag( &ctx, 0UL, 1UL, 905UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
+  reply = fd_chunk_to_laddr_const( reply_mem, mcache[2].chunk );
+  FD_TEST( seqs[0]==3UL && mcache[2].sig==905UL );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !ctx.failover_hist_adopted );
+  ctx.keyswitch_state = FD_KEYSWITCH_STATE_UNLOCKED;
+  /* Also while the admin tile's switch request waits for replay to catch
+     up, before this tile halted for it. */
+  fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_SWITCH_PENDING );
+  after_frag( &ctx, 0UL, 1UL, 906UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
+  reply = fd_chunk_to_laddr_const( reply_mem, mcache[3].chunk );
+  FD_TEST( seqs[0]==4UL && mcache[3].sig==906UL );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_INVALID && !ctx.failover_hist_adopted );
+  fd_keyswitch_state( ctx.id_keyswitch, FD_KEYSWITCH_STATE_UNLOCKED );
+  seqs[0] = 1UL; /* the capacity and success steps below keep their frame slots */
+
+  /* A client that stands by keeps the rank it would get back if the
+     imported slots cannot fit. */
+  ag_hist_t hist = { .anchor = 12UL, .last_leader_slot = 80UL, .vote_bound = 83UL, .rec_cnt = AG_HIST_MAX };
+  for( ulong i=0UL; i<hist.rec_cnt; i++ ) {
+    hist.rec[ i ].slot  = 32UL+i;
+    hist.rec[ i ].flags = AG_HIST_FLAG_VOTED;
+  }
+  FD_TEST( !ag_hist_ser( &hist, ctx.adopt_req+FD_VOTOR_ADOPT_REQ_HDR_SZ, AG_HIST_SER_MAX, &ctx.adopt_req_sz ) );
+  ctx.adopt_req_sz += FD_VOTOR_ADOPT_REQ_HDR_SZ;
+  ulong free = ag_votor_metrics( ctx.votor ).slot_state_pool_free;
+  ctx.vote_authority = 0; /* no authority, so the guard above stays out of the way and the capacity error is what is tested */
+  after_frag( &ctx, 0UL, 1UL, 902UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
+  reply = fd_chunk_to_laddr_const( reply_mem, mcache[1].chunk );
+  FD_TEST( seqs[0]==2UL && mcache[1].sig==902UL );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_ERR_CAPACITY && !ctx.failover_hist_adopted );
+  FD_TEST( !ctx.vote_authority );
+  FD_TEST( ctx.adopted_last_leader_slot==ULONG_MAX );
+  FD_TEST( ag_votor_get_vote_bound( ctx.votor )==ULONG_MAX );
+  FD_TEST( ag_votor_metrics( ctx.votor ).highest_final_cert_slot==0UL );
+  FD_TEST( ag_votor_metrics( ctx.votor ).slot_state_pool_free==free );
+
+  ctx.vote_authority = 0;
+  FD_STORE( ulong, ctx.adopt_req+FD_VOTOR_ADOPT_REQ_HDR_SZ, 9UL );
+  ctx.adopt_req_sz = FD_VOTOR_ADOPT_REQ_HDR_SZ+FD_VOTOR_ADOPT_EMPTY_SZ;
+  after_frag( &ctx, 0UL, 2UL, 903UL, ctx.adopt_req_sz, 0UL, 0UL, stem );
+  reply = fd_chunk_to_laddr_const( reply_mem, mcache[2].chunk );
+  FD_TEST( seqs[0]==3UL && mcache[2].sig==903UL );
+  FD_TEST( reply->result==FD_VOTOR_ADOPT_SUCCESS && ctx.failover_hist_adopted );
+  FD_TEST( ag_votor_get_vote_bound( ctx.votor )==9UL );
+
+  hist_teardown( &ctx );
+}
+
+/* Test that the exporter's floors and dropped votes reach the adopter
+   as the history's vote bound without changing the exporter's own
+   consensus state. */
+
+static void
+test_export_leaves_consensus_alone( void ) {
+  static fd_votor_tile_t ctx;
+  hist_setup( &ctx );
+
+  static uchar          hist_mem[ 5UL*sizeof(fd_votor_hist_msg_t) ] __attribute__((aligned(FD_CHUNK_SZ)));
+  ulong                 hist_chunks = ( sizeof(fd_votor_hist_msg_t)+FD_CHUNK_SZ-1UL )/FD_CHUNK_SZ;
+  static fd_frag_meta_t mcache[ 8 ];
+  fd_frag_meta_t * mcaches[] = { mcache };
+  ulong seqs[] = { 0UL }, depths[] = { 8UL };
+  ulong cr_avail = 64UL, min_cr_avail = 64UL;
+  int   reliable = 0;
+  fd_stem_context_t stem[ 1 ] = {{
+    .mcaches=mcaches, .seqs=seqs, .depths=depths,
+    .cr_avail=&cr_avail, .min_cr_avail=&min_cr_avail,
+    .cr_decrement_amount=1UL, .out_reliable=&reliable
+  }};
+  ctx.hist_out_idx    = 0UL;
+  ctx.hist_out_mem    = hist_mem;
+  ctx.hist_out_chunk0 = 0UL;
+  ctx.hist_out_wmark  = 3UL*hist_chunks; /* four frames, no wrap */
+  ctx.hist_out_chunk  = 0UL;
+
+  /* A notar vote the tile built and sent.  The root counts as voted, so
+     the history holds it and slot 1. */
+  ag_block_info_t block = {0};
+  memset( block.hash, 1, sizeof(ag_block_hash_t) );
+  ag_votor_process_replay( ctx.votor, 1UL, &block );
+  uchar reason;
+  FD_TEST( ag_votor_poll_vote( ctx.votor, &ctx.scratch.vote, &reason ) && ag_vote_slot( &ctx.scratch.vote )==1UL );
+  failover_after_vote( &ctx, stem, 1UL, 1 );
+  fd_votor_hist_msg_t const * msg = fd_chunk_to_laddr_const( hist_mem, mcache[ 0 ].chunk );
+  FD_TEST( seqs[0]==1UL && msg->has_vote && msg->vote_slot==1UL && msg->hist.rec_cnt==2UL );
+  FD_TEST( msg->hist.vote_bound==ULONG_MAX && ag_votor_get_vote_bound( ctx.votor )==ULONG_MAX );
+  FD_TEST( ctx.last_vote_slot==1UL && ctx.highest_unsent_slot==ULONG_MAX );
+
+  /* A vote in slot 21 the tile did not send: the exported bound covers
+     its window, the library keeps no bound and no unsent mark. */
+  failover_after_vote( &ctx, stem, 21UL, 0 );
+  msg = fd_chunk_to_laddr_const( hist_mem, mcache[ 1 ].chunk );
+  FD_TEST( seqs[0]==2UL && !msg->has_vote && msg->hist.vote_bound==23UL );
+  FD_TEST( ctx.last_vote_slot==1UL && ctx.highest_unsent_slot==21UL );
+  FD_TEST( ag_votor_get_vote_bound( ctx.votor )==ULONG_MAX );
+  ag_hist_t local;
+  FD_TEST( !ag_votor_hist_export( ctx.votor, ULONG_MAX, &local ) );
+  FD_TEST( local.rec_cnt==2UL && local.rec[ 1 ].slot==1UL && ( local.rec[ 1 ].flags & AG_HIST_FLAG_VOTED_NOTAR ) && !( local.rec[ 1 ].flags & AG_HIST_FLAG_BAD_WINDOW ) );
+
+  /* The restart and catch-up floors raise the exported bound the same
+     way, and only the highest window counts. */
+  ctx.vote_history_slot = 30UL; /* its window is 28..31 */
+  failover_after_leader( &ctx, stem );
+  msg = fd_chunk_to_laddr_const( hist_mem, mcache[ 2 ].chunk );
+  FD_TEST( seqs[0]==3UL && msg->hist.vote_bound==31UL );
+  ctx.catchup_vote_slot = 9UL;
+  failover_after_leader( &ctx, stem );
+  msg = fd_chunk_to_laddr_const( hist_mem, mcache[ 3 ].chunk );
+  FD_TEST( seqs[0]==4UL && msg->hist.vote_bound==31UL );
+  FD_TEST( ag_votor_get_vote_bound( ctx.votor )==ULONG_MAX );
+
+  hist_teardown( &ctx );
+  FD_LOG_NOTICE(( "pass: test_export_leaves_consensus_alone" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -2662,6 +3118,12 @@ main( int     argc,
   test_write_vote_history();
   test_boot_vote_history_floor();
   test_reward_certs();
+  test_history_raises_the_leader_floor();
+  test_failover_off();
+  test_switch_runs_the_failover_rule();
+  test_operator_switch_votes();
+  test_adopt_refused_while_voting();
+  test_export_leaves_consensus_alone();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

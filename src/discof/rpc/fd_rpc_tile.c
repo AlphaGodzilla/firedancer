@@ -1,5 +1,4 @@
 #include "../replay/fd_replay_tile.h"
-#include "../tower/fd_tower_tile.h"
 #include "../genesis/fd_genesi_tile.h"
 #include "../votor/fd_votor_tile.h"
 #include "../../choreo/votor/ag_cert.h"
@@ -24,7 +23,6 @@
 #include "../../flamenco/accdb/fd_accdb_shmem.h"
 #include "../../tango/fseq/fd_fseq.h"
 #include "../../flamenco/gossip/fd_gossip_message.h"
-#include "../../flamenco/runtime/program/vote/fd_vote_codec_tmpl.h"
 #include "../../util/net/fd_ip4.h"
 #include "../../waltz/http/fd_http_server.h"
 #include "../../waltz/http/fd_http_server_private.h"
@@ -44,7 +42,7 @@
 #include <linux/futex.h>
 #include "generated/fd_rpc_tile_seccomp.h"
 
-#define FD_RPC_AGAVE_API_VERSION "4.3.0-rc.0"
+#define FD_RPC_AGAVE_API_VERSION "4.4.0"
 
 #define FD_HTTP_SERVER_RPC_MAX_REQUEST_LEN       8192UL
 
@@ -56,7 +54,6 @@
 #define IN_KIND_REPLAY      (0)
 #define IN_KIND_GENESI      (1)
 #define IN_KIND_GOSSIP_OUT  (2)
-#define IN_KIND_TOWER       (3)
 #define IN_KIND_EPOCH       (5)
 #define IN_KIND_VOTOR       (6)
 
@@ -440,7 +437,6 @@ fd_rpc_mleaders_get_leader_for_slot( fd_multi_epoch_leaders_t const * mleaders,
 
 struct fd_rpc_tile {
   int delay_startup;
-  int alpenglow;
   int waker_rearm_pending;
 
   fd_http_server_t * http;
@@ -449,6 +445,13 @@ struct fd_rpc_tile {
   ulong   ws_subscribers_vote_cnt;
   ulong * ws_subscribers_slot;
   ulong   ws_subscribers_slot_cnt;
+
+  /* Identical subscriptions share one subscription id while any
+     subscriber remains, and new subscriptions draw ids from a single
+     incrementing counter. */
+  ulong   ws_sub_id_vote;
+  ulong   ws_sub_id_slot;
+  ulong   ws_sub_id_next;
 
   fd_rpc_cluster_node_dlist_t * cluster_nodes_dlist;
   fd_rpc_cluster_node_t cluster_nodes[ FD_CONTACT_INFO_TABLE_SIZE ];
@@ -534,6 +537,7 @@ fd_rpc_ws_subscriber_vote_add( fd_rpc_tile_t * ctx,
     if( FD_UNLIKELY( ctx->ws_subscribers_vote[ i ]==ws_conn_id ) ) return;
 
   FD_TEST( ctx->ws_subscribers_vote_cnt<ctx->http->max_ws_conns );
+  if( FD_UNLIKELY( !ctx->ws_subscribers_vote_cnt ) ) ctx->ws_sub_id_vote = ctx->ws_sub_id_next++;
   ctx->ws_subscribers_vote[ ctx->ws_subscribers_vote_cnt++ ] = ws_conn_id;
 }
 
@@ -558,6 +562,7 @@ fd_rpc_ws_subscriber_slot_add( fd_rpc_tile_t * ctx,
     if( FD_UNLIKELY( ctx->ws_subscribers_slot[ i ]==ws_conn_id ) ) return;
 
   FD_TEST( ctx->ws_subscribers_slot_cnt<ctx->http->max_ws_conns );
+  if( FD_UNLIKELY( !ctx->ws_subscribers_slot_cnt ) ) ctx->ws_sub_id_slot = ctx->ws_sub_id_next++;
   ctx->ws_subscribers_slot[ ctx->ws_subscribers_slot_cnt++ ] = ws_conn_id;
 }
 
@@ -756,8 +761,6 @@ before_frag( fd_rpc_tile_t *   ctx,
              ulong             seq FD_PARAM_UNUSED,
              ulong             sig ) {
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_GOSSIP_OUT ) ) {
-    /* To match Agave, voteSubscribe shouldn't work under Alpenglow. */
-    if( sig==FD_GOSSIP_UPDATE_TAG_VOTE ) return ctx->alpenglow || !ctx->ws_subscribers_vote_cnt;
     return sig!=FD_GOSSIP_UPDATE_TAG_CONTACT_INFO &&
            sig!=FD_GOSSIP_UPDATE_TAG_CONTACT_INFO_REMOVE;
   }
@@ -772,113 +775,6 @@ before_frag( fd_rpc_tile_t *   ctx,
   return 0;
 }
 
-static int
-fd_rpc_extract_vote_notification( fd_gossip_vote_t const * vote,
-                                  fd_pubkey_t *            vote_pubkey,
-                                  fd_hash_t *              hash,
-                                  long *                   timestamp,
-                                  uchar *                  has_timestamp,
-                                  fd_signature_t *         signature,
-                                  ulong *                  slots,
-                                  ulong *                  slots_cnt ) {
-  uchar txn_mem[ FD_TXN_MAX_SZ ] __attribute__((aligned(alignof(fd_txn_t))));
-  ulong txn_sz = fd_txn_parse( vote->transaction, vote->transaction_len, txn_mem, NULL );
-  if( FD_UNLIKELY( !txn_sz ) ) return 0;
-
-  fd_txn_t const * txn = (fd_txn_t const *)txn_mem;
-  if( FD_UNLIKELY( !fd_txn_is_simple_vote_transaction( txn, vote->transaction ) ) ) return 0;
-  if( FD_UNLIKELY( txn->instr_cnt!=1UL || txn->signature_cnt<1UL ) ) return 0;
-
-  fd_txn_instr_t const * instr = &txn->instr[ 0 ];
-  if( FD_UNLIKELY( !instr->acct_cnt ) ) return 0;
-  uchar const * instr_accts = fd_txn_get_instr_accts( instr, vote->transaction );
-  uchar vote_pubkey_idx = instr_accts[ 0 ];
-  if( FD_UNLIKELY( vote_pubkey_idx>=txn->acct_addr_cnt ) ) return 0;
-
-  fd_pubkey_t const * acct_addrs = (fd_pubkey_t const *)fd_type_pun_const( vote->transaction + txn->acct_addr_off );
-  *vote_pubkey = acct_addrs[ vote_pubkey_idx ];
-
-  fd_vote_instruction_t ix[1];
-  if( FD_UNLIKELY( !fd_vote_instruction_deserialize( ix, fd_txn_get_instr_data( instr, vote->transaction ), instr->data_sz ) ) ) return 0;
-
-  *slots_cnt = 0UL;
-  *has_timestamp = 0;
-  *timestamp = 0L;
-
-  switch( ix->discriminant ) {
-    case fd_vote_instruction_enum_tower_sync: {
-      fd_tower_sync_t const * v = &ix->tower_sync;
-      for( ulong i=0UL; i<v->lockouts_cnt; i++ ) slots[ (*slots_cnt)++ ] =
-          deq_fd_vote_lockout_t_peek_index_const( v->lockouts, i )->slot;
-      *hash = v->hash;
-      *has_timestamp = v->has_timestamp;
-      *timestamp = v->timestamp;
-      break;
-    }
-    case fd_vote_instruction_enum_tower_sync_switch: {
-      fd_tower_sync_t const * v = &ix->tower_sync_switch.tower_sync;
-      for( ulong i=0UL; i<v->lockouts_cnt; i++ ) slots[ (*slots_cnt)++ ] =
-          deq_fd_vote_lockout_t_peek_index_const( v->lockouts, i )->slot;
-      *hash = v->hash;
-      *has_timestamp = v->has_timestamp;
-      *timestamp = v->timestamp;
-      break;
-    }
-    default:
-      /* Legacy vote instructions not supported */
-      return 0;
-  }
-
-  *signature = FD_LOAD( fd_signature_t, fd_txn_get_signatures( txn, vote->transaction ) );
-  return *slots_cnt>0UL;
-}
-
-static void
-fd_rpc_publish_vote_event( fd_rpc_tile_t *          ctx,
-                           fd_gossip_vote_t const * vote ) {
-  if( FD_UNLIKELY( !ctx->ws_subscribers_vote_cnt ) ) return;
-
-  fd_pubkey_t vote_pubkey[1];
-  fd_hash_t hash[1];
-  long timestamp = 0L;
-  uchar has_timestamp = 0;
-  fd_signature_t signature[1];
-  ulong slots[ FD_VOTE_INSTR_MAX_LOCKOUT_OFFSETS_LEN ];
-  ulong slots_cnt = 0UL;
-
-  if( FD_UNLIKELY( !fd_rpc_extract_vote_notification( vote, vote_pubkey, hash, &timestamp, &has_timestamp, signature, slots, &slots_cnt ) ) ) return;
-
-  FD_BASE58_ENCODE_32_BYTES( vote_pubkey->uc, vote_pubkey_b58 );
-  FD_BASE58_ENCODE_32_BYTES( hash->uc, hash_b58 );
-  FD_BASE58_ENCODE_64_BYTES( signature->uc, signature_b58 );
-
-  char txn_base64[ FD_BASE64_ENC_SZ( sizeof(vote->transaction) ) ];
-  ulong txn_base64_len = fd_base64_encode( txn_base64, vote->transaction, vote->transaction_len );
-
-  ulong sent_cnt = 0UL;
-  for( ulong i=0UL; i<ctx->ws_subscribers_vote_cnt; ) {
-    ulong ws_conn_id = ctx->ws_subscribers_vote[ i ];
-    fd_http_server_printf( ctx->http, "{\"jsonrpc\":\"2.0\",\"method\":\"voteNotification\",\"params\":{\"subscription\":0,\"result\":{\"votePubkey\":\"%s\",\"slots\":[", vote_pubkey_b58 );
-    for( ulong j=0UL; j<slots_cnt; j++ ) fd_http_server_printf( ctx->http, "%s%lu", j ? "," : "", slots[ j ] );
-    fd_http_server_printf( ctx->http, "],\"hash\":\"%s\",", hash_b58 );
-    if( FD_LIKELY( has_timestamp ) ) fd_http_server_printf( ctx->http, "\"timestamp\":%ld,", timestamp );
-    else                             fd_http_server_printf( ctx->http, "\"timestamp\":null," );
-    fd_http_server_printf( ctx->http, "\"signature\":\"%s\",\"transaction\":[\"%.*s\",\"base64\"]}}}\n", signature_b58, (int)txn_base64_len, txn_base64 );
-
-    if( FD_UNLIKELY( fd_http_server_ws_send( ctx->http, ws_conn_id ) ) ) {
-      fd_rpc_ws_subscriber_vote_remove( ctx, ws_conn_id );
-      fd_http_server_ws_close( ctx->http, ws_conn_id, FD_HTTP_SERVER_CONNECTION_CLOSE_TOO_SLOW );
-      continue;
-    }
-    if( FD_UNLIKELY( i>=ctx->ws_subscribers_vote_cnt || ctx->ws_subscribers_vote[ i ]!=ws_conn_id ) ) continue;
-    sent_cnt++;
-    i++;
-  }
-
-  FD_MCNT_INC( RPC, WEBSOCKET_NOTIFICATION_PUBLISHED_VOTE, !!sent_cnt );
-  FD_MCNT_INC( RPC, WEBSOCKET_NOTIFICATION_TX_VOTE,          sent_cnt );
-}
-
 static void
 fd_rpc_publish_slot_event( fd_rpc_tile_t *                    ctx,
                            fd_replay_slot_completed_t const * slot_completed ) {
@@ -888,7 +784,8 @@ fd_rpc_publish_slot_event( fd_rpc_tile_t *                    ctx,
   for( ulong i=0UL; i<ctx->ws_subscribers_slot_cnt; ) {
     ulong ws_conn_id = ctx->ws_subscribers_slot[ i ];
     fd_http_server_printf( ctx->http,
-                           "{\"jsonrpc\":\"2.0\",\"method\":\"slotNotification\",\"params\":{\"subscription\":0,\"result\":{\"parent\":%lu,\"root\":%lu,\"slot\":%lu}}}\n",
+                           "{\"jsonrpc\":\"2.0\",\"method\":\"slotNotification\",\"params\":{\"subscription\":%lu,\"result\":{\"parent\":%lu,\"root\":%lu,\"slot\":%lu}}}\n",
+                           ctx->ws_sub_id_slot,
                            slot_completed->parent_slot,
                            slot_completed->root_slot,
                            slot_completed->slot );
@@ -990,12 +887,10 @@ returnable_frag( fd_rpc_tile_t *     ctx,
         FD_TEST( msg->bank_idx<ctx->max_live_slots );
         ctx->finalized_idx = msg->bank_idx;
 
-        if( FD_UNLIKELY( ctx->alpenglow ) ) {
-          if( FD_LIKELY( ctx->confirmed_idx!=ULONG_MAX ) ) fd_stem_publish( stem, ctx->replay_out->idx, ctx->confirmed_idx, 0UL, 0UL, 0UL, 0UL, 0UL );
-          ctx->confirmed_idx = msg->bank_idx;
+        if( FD_LIKELY( ctx->confirmed_idx!=ULONG_MAX ) ) fd_stem_publish( stem, ctx->replay_out->idx, ctx->confirmed_idx, 0UL, 0UL, 0UL, 0UL, 0UL );
+        ctx->confirmed_idx = msg->bank_idx;
 
-          if( FD_LIKELY( ctx->cluster_confirmed_slot!=ULONG_MAX ) ) fd_rpc_cluster_finalized( ctx, msg->slot );
-        }
+        if( FD_LIKELY( ctx->cluster_confirmed_slot!=ULONG_MAX ) ) fd_rpc_cluster_finalized( ctx, msg->slot );
         break;
       }
       case REPLAY_SIG_DROP_BANK_REF: {
@@ -1041,19 +936,7 @@ returnable_frag( fd_rpc_tile_t *     ctx,
         fd_rpc_cluster_node_dlist_idx_remove( ctx->cluster_nodes_dlist, update->contact_info_remove->idx, ctx->cluster_nodes );
         break;
       }
-      case FD_GOSSIP_UPDATE_TAG_VOTE: {
-        fd_rpc_publish_vote_event( ctx, update->vote->value );
-        break;
-      }
       default: break;
-    }
-  } else if( ctx->in_kind[ in_idx ]==IN_KIND_TOWER ) {
-    if( FD_LIKELY( sig==FD_TOWER_SIG_SLOT_CONFIRMED ) ) {
-      fd_tower_slot_confirmed_t const * msg = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
-      if( FD_LIKELY( msg->level==FD_TOWER_SLOT_CONFIRMED_OPTIMISTIC ) ) {
-        if( FD_LIKELY( ctx->cluster_confirmed_slot==ULONG_MAX ) ) ctx->cluster_confirmed_slot = msg->slot;
-        else                                                      ctx->cluster_confirmed_slot = fd_ulong_max( ctx->cluster_confirmed_slot, msg->slot );
-      }
     }
   } else if( ctx->in_kind[ in_idx ]==IN_KIND_EPOCH ) {
     fd_epoch_info_msg_t const * msg = fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk );
@@ -1811,7 +1694,7 @@ getAccountInfo( fd_rpc_tile_t *         ctx,
                              &acct_lamports, &acct_executable, acct_owner,
                              ctx->scratch.accdb_data_buf, &acct_data_len );
   if( FD_UNLIKELY( !acct_lamports ) ) {
-    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"slot\":%lu},\"value\":null},\"id\":%s}\n", info->slot, id_cstr );
+    return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":{\"context\":{\"apiVersion\":\"%s\",\"slot\":%lu},\"value\":null},\"id\":%s}\n", FD_RPC_AGAVE_API_VERSION, info->slot, id_cstr );
   }
 
   fd_http_server_printf( ctx->http, "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"context\":{\"apiVersion\":\"%s\",\"slot\":%lu},\"value\":", id_cstr, FD_RPC_AGAVE_API_VERSION, info->slot );
@@ -1919,7 +1802,7 @@ getClusterNodes( fd_rpc_tile_t *         ctx,
         case FD_GOSSIP_CONTACT_INFO_SOCKET_RPC_PUBSUB:        name = "pubsub"; break;
         case FD_GOSSIP_CONTACT_INFO_SOCKET_SERVE_REPAIR:      name = "serveRepair"; break;
         /* Even though Agave does not support "tpu" and "tpuForwards"
-           (hardcoded null), frankendacer/firedancer still support
+           (hardcoded null), Firedancer still supports
            UDP-TPU. */
         case FD_GOSSIP_CONTACT_INFO_SOCKET_TPU:               name = "tpu"; break;
         case FD_GOSSIP_CONTACT_INFO_SOCKET_TPU_FORWARDS:      name = "tpuForwards"; break;
@@ -2725,7 +2608,7 @@ voteSubscribe( fd_rpc_tile_t *         ctx,
 
   fd_rpc_ws_subscriber_vote_add( ctx, ws_conn_id );
 
-  return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":0,\"id\":%s}\n", id_cstr );
+  return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":%lu,\"id\":%s}\n", ctx->ws_sub_id_vote, id_cstr );
 }
 
 static fd_http_server_response_t
@@ -2745,7 +2628,7 @@ slotSubscribe( fd_rpc_tile_t *         ctx,
 
   fd_rpc_ws_subscriber_slot_add( ctx, ws_conn_id );
 
-  return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":0,\"id\":%s}\n", id_cstr );
+  return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":%lu,\"id\":%s}\n", ctx->ws_sub_id_slot, id_cstr );
 }
 
 static fd_http_server_response_t
@@ -2769,7 +2652,7 @@ voteUnsubscribe( fd_rpc_tile_t *         ctx,
   }
 
   int unsubscribed = 0;
-  if( FD_LIKELY( subscription->u==0UL ) )
+  if( FD_LIKELY( subscription->u==ctx->ws_sub_id_vote ) )
     unsubscribed = fd_rpc_ws_subscriber_vote_remove( ctx, ws_conn_id );
 
   return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":%s,\"id\":%s}\n", unsubscribed ? "true" : "false", id_cstr );
@@ -2796,7 +2679,7 @@ slotUnsubscribe( fd_rpc_tile_t *         ctx,
   }
 
   int unsubscribed = 0;
-  if( FD_LIKELY( subscription->u==0UL ) )
+  if( FD_LIKELY( subscription->u==ctx->ws_sub_id_slot ) )
     unsubscribed = fd_rpc_ws_subscriber_slot_remove( ctx, ws_conn_id );
 
   return PRINTF_JSON( ctx, "{\"jsonrpc\":\"2.0\",\"result\":%s,\"id\":%s}\n", unsubscribed ? "true" : "false", id_cstr );
@@ -3204,13 +3087,15 @@ unprivileged_init( fd_topo_t const *      topo,
   void * _zstd_wksp   = FD_SCRATCH_ALLOC_APPEND( l, 16UL,                     zstd_wksp_sz                                           );
 
   ctx->delay_startup       = tile->rpc.delay_startup;
-  ctx->alpenglow           = tile->rpc.alpenglow;
   fd_alpenglow_pda( "carlgration", ctx->ag_genesis_cert_addr );
   ctx->waker_rearm_pending = 0;
   ctx->ws_subscribers_vote = _ws_sub_vote;
   ctx->ws_subscribers_vote_cnt = 0UL;
   ctx->ws_subscribers_slot = _ws_sub_slot;
   ctx->ws_subscribers_slot_cnt = 0UL;
+  ctx->ws_sub_id_vote          = 0UL;
+  ctx->ws_sub_id_slot          = 0UL;
+  ctx->ws_sub_id_next          = 0UL;
 
   ctx->keyswitch = fd_keyswitch_join( fd_topo_obj_laddr( topo, tile->id_keyswitch_obj_id ) );
   FD_TEST( ctx->keyswitch );
@@ -3262,8 +3147,6 @@ unprivileged_init( fd_topo_t const *      topo,
     if     ( FD_LIKELY( !strcmp( link->name, "replay_slot"  ) ) ) ctx->in_kind[ i ] = IN_KIND_REPLAY;
     else if( FD_LIKELY( !strcmp( link->name, "genesi_out"   ) ) ) ctx->in_kind[ i ] = IN_KIND_GENESI;
     else if( FD_LIKELY( !strcmp( link->name, "gossip_ciaddr" ) ) ) ctx->in_kind[ i ] = IN_KIND_GOSSIP_OUT;
-    else if( FD_LIKELY( !strcmp( link->name, "gossip_vote"  ) ) ) ctx->in_kind[ i ] = IN_KIND_GOSSIP_OUT;
-    else if( FD_LIKELY( !strcmp( link->name, "tower_out"    ) ) ) ctx->in_kind[ i ] = IN_KIND_TOWER;
     else if( FD_LIKELY( !strcmp( link->name, "replay_epoch" ) ) ) ctx->in_kind[ i ] = IN_KIND_EPOCH;
     else if( FD_UNLIKELY( !strcmp( link->name, "votor_out"  ) ) ) ctx->in_kind[ i ] = IN_KIND_VOTOR;
     else FD_LOG_ERR(( "unexpected link name %s", link->name ));
