@@ -23,6 +23,7 @@
 #include "../../disco/repair/fd_repair_serde.h"
 #include "../../disco/net/fd_net_tile.h"
 #include "../../discof/backup/fd_backup.h"
+#include "../../discof/arb/fd_arbnotify.h"
 #include "../../discof/restore/fd_snapct_tile.h"
 #include "../../disco/gui/fd_gui_config_parse.h"
 #include "../../disco/quic/fd_tpu.h"
@@ -40,7 +41,6 @@
 #include "../../flamenco/events/fd_event_runtime.h"
 #include "../../flamenco/progcache/fd_progcache.h"
 #include "../../flamenco/runtime/fd_cost_tracker.h"
-#include "../../discof/arb/fd_arbnotify.h"
 
 #include <sys/random.h>
 #include <sys/types.h>
@@ -605,17 +605,13 @@ fd_topo_initialize( config_t * config ) {
 
   /* arb_notify / arb_notify_rp 是命中通知环：execle 与 execrp tile 在交易
      命中 arbfilter 时把命中的 (程序, 指令前缀) 与这笔交易会被提交的全部账户、
-     所属 accdb fork 一起发布出来，验证器内部
-     没有消费者，外部程序（`arb watch`）裸消费。link 必须声明
-     permit_no_consumers：没有声明可靠消费者的 link，stem 不会为它建立流控
-     表，fd_stem_publish 因此永不阻塞，发布不进关键路径。
+     所属 accdb fork 一起发布出来，验证器内部没有消费者，外部程序（`arb watch`）
+     裸消费。link 必须声明 permit_no_consumers：没有声明可靠消费者的 link，stem
+     不会为它建立流控表，fd_stem_publish 因此永不阻塞，发布不进关键路径。
 
-     mcache/dcache 与 arbfilter 同在 `arbfilter` 工作区，外部程序映射一次
-     工作区就能同时拿到过滤器、两条环的全部实例。mtu 必须取
-     sizeof(fd_arbnotify_t)，对象 id 写进 props 供外部程序定位。
-
-     rec_sz 是记录尺寸的独立副本：记录是定长裸布局，外部读者在解读记录前必须
-     用它与自己的 sizeof(fd_arbnotify_t) 比对，不符说明两边来自不同的构建。 */
+     mcache/dcache 与 arbfilter 同在 `arbfilter` 工作区，外部程序映射一次工作区
+     就能同时拿到过滤器、两条环的全部实例。mtu 必须取 sizeof(fd_arbnotify_t)，
+     对象 id 与 rec_sz 写进 props 供外部程序定位与校验。 */
   FOR(execle_tile_cnt) {
     fd_topo_link_t * link = fd_topob_link( topo, FD_ARBNOTIFY_LINK_LE, "arbfilter", FD_ARBNOTIFY_DEPTH, sizeof(fd_arbnotify_t), 1UL );
     link->permit_no_consumers = 1;
@@ -1096,6 +1092,17 @@ fd_topo_initialize( config_t * config ) {
   /**/                 fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   setup_topo_footer_cache( topo, "banks" );
+
+  {
+    /* 唯一的 arbfilter 对象存放 DEX 程序 id 集合、热池账户表与 exec tile 的计数器。
+       每个 exec tile 都以读写方式映射它，因为要累加 emit/skip 计数；验证器之外的
+       工具（见 `arb` 动作）以只读方式映射它做转储，以读写方式映射它改配置。对象 id
+       写入拓扑 props，供这些工具查找。 */
+    fd_topo_obj_t * arbf_obj = fd_topob_obj( topo, "arbfilter", "arbfilter" );
+    FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], arbf_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i ) ], arbf_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, arbf_obj->id, "arbfilter" ) );
+  }
   setup_topo_execrp_result( topo, "execrp_replay", execrp_tile_cnt );
   FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FOR(resolv_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "resolv", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
@@ -1384,18 +1391,6 @@ fd_topo_initialize( config_t * config ) {
   }
   FD_TEST( fd_pod_insertf_ulong( topo->props, accdb_obj->id, "accdb" ) );
 
-  /* 唯一的 arbfilter 对象存放 DEX 程序 id 集合、热池账户表与 exec
-     tile 的计数器。每个 exec tile 都以读写方式映射它，因为要累加
-     emit/skip 计数；验证器之外的工具（见 `arb` 动作）以只读方式映射
-     它做转储，以读写方式映射它改配置。对象 id 写入拓扑 props，供这些
-     工具查找。 */
-  {
-    fd_topo_obj_t * arbf_obj = fd_topob_obj( topo, "arbfilter", "arbfilter" );
-    FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], arbf_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
-    FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i ) ], arbf_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
-    FD_TEST( fd_pod_insertf_ulong( topo->props, arbf_obj->id, "arbfilter" ) );
-  }
-
   /* Each shred tile publishes the highest slot it relayed on turbine
      (getMaxRetransmitSlot) into an fseq that rpc reads on request. */
   if( FD_UNLIKELY( rpc_enabled ) ) {
@@ -1422,6 +1417,16 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_tile_uses( topo, accdb_tile, fseq_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
     FD_TEST( fd_pod_insertf_ulong( topo->props, fseq_obj->id, "accdb_epoch.rpc" ) );
   }
+  {
+    /* `arb` 动作是 accdb 的只读消费者，但它不是 tile，accdb tile 因此无法从
+       tile use 里收集它的 epoch 槽。这里照 rpc tile 的写法给它一个专用 fseq：
+       验证器内部没有谁写它，由外部进程以读写方式映射，在读取账户期间把自己的
+       epoch 发布进去。 */
+    fd_topo_obj_t * fseq_obj = fd_topob_obj( topo, "fseq", "metric" );
+    fd_topo_tile_t * accdb_tile = &topo->tiles[ fd_topo_find_tile( topo, "accdb", 0UL ) ];
+    fd_topob_tile_uses( topo, accdb_tile, fseq_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, fseq_obj->id, "accdb_epoch.arb" ) );
+  }
   for( ulong i=0UL; i<resolv_tile_cnt; i++ ) {
     fd_topo_obj_t * fseq_obj = fd_topob_obj( topo, "fseq", "metric" );
     fd_topo_tile_t * resolv_tile = &topo->tiles[ fd_topo_find_tile( topo, "resolv", i   ) ];
@@ -1445,17 +1450,6 @@ fd_topo_initialize( config_t * config ) {
     fd_topob_tile_uses( topo, snapmk_tile, fseq_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
     fd_topob_tile_uses( topo, accdb_tile,  fseq_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
     FD_TEST( fd_pod_insert_ulong( topo->props, "accdb_epoch.snapmk", fseq_obj->id ) );
-  }
-
-  /* `arb` 动作是 accdb 的只读消费者，但它不是 tile，accdb tile 因此
-     无法从 tile use 里收集它的 epoch 槽。这里照 rpc tile 的写法给它
-     一个专用 fseq：验证器内部没有谁写它，由外部进程以读写方式映射，
-     在读取账户期间把自己的 epoch 发布进去。 */
-  {
-    fd_topo_obj_t * fseq_obj = fd_topob_obj( topo, "fseq", "metric" );
-    fd_topo_tile_t * accdb_tile = &topo->tiles[ fd_topo_find_tile( topo, "accdb", 0UL ) ];
-    fd_topob_tile_uses( topo, accdb_tile, fseq_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
-    FD_TEST( fd_pod_insertf_ulong( topo->props, fseq_obj->id, "accdb_epoch.arb" ) );
   }
 
   fd_pod_insert_int( topo->props, "sandbox", config->development.sandbox ? 1 : 0 );
