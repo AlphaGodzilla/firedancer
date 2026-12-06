@@ -175,9 +175,17 @@ init( config_t const * config ) {
       FD_LOG_ERR(( "mount of hugetlbfs at `%s` failed (%i-%s)", mount_path[ i ], errno, fd_io_strerror( errno ) ));
     if( FD_UNLIKELY( chown( mount_path[ i ], config->uid, config->gid ) ) )
       FD_LOG_ERR(( "chown of hugetlbfs at `%s` failed (%i-%s)", mount_path[ i ], errno, fd_io_strerror( errno ) ));
-    if( FD_UNLIKELY( chmod( mount_path[ i ], S_IRUSR | S_IWUSR | S_IXUSR ) ) )
+    /* Group read/execute lets a second (non-root) process of the same
+       group open the workspaces created below.  The workspaces themselves
+       are created group readable/writable, see fd_topo.c and run.c. */
+    if( FD_UNLIKELY( chmod( mount_path[ i ], S_IRUSR | S_IWUSR | S_IXUSR | S_IRGRP | S_IXGRP ) ) )
       FD_LOG_ERR(( "chmod of hugetlbfs at `%s` failed (%i-%s)", mount_path[ i ], errno, fd_io_strerror( errno ) ));
   }
+
+  /* The parent of the two mounts must also be group traversable, otherwise
+     a process that is only in the group cannot reach the workspaces. */
+  if( FD_UNLIKELY( chmod( config->hugetlbfs.mount_path, S_IRUSR | S_IWUSR | S_IXUSR | S_IRGRP | S_IXGRP ) ) )
+    FD_LOG_ERR(( "chmod of `%s` failed (%i-%s)", config->hugetlbfs.mount_path, errno, fd_io_strerror( errno ) ));
 }
 
 static void
@@ -332,9 +340,9 @@ check( config_t const * config,
   else if( FD_UNLIKELY( result2 ) )
     PARTIALLY_CONFIGURED( "mount `%s` does not exist", mount_path[ 1 ] );
 
-  CHECK( check_dir( config->hugetlbfs.mount_path, config->uid, config->gid, S_IFDIR | S_IRUSR | S_IWUSR | S_IXUSR ) );
+  CHECK( check_dir( config->hugetlbfs.mount_path, config->uid, config->gid, S_IFDIR | S_IRUSR | S_IWUSR | S_IXUSR | S_IRGRP | S_IXGRP ) );
   for( ulong i=0UL; i<2UL; i++ ) {
-    CHECK( check_dir( mount_path[ i ], config->uid, config->gid, S_IFDIR | S_IRUSR | S_IWUSR | S_IXUSR ) );
+    CHECK( check_dir( mount_path[ i ], config->uid, config->gid, S_IFDIR | S_IRUSR | S_IWUSR | S_IXUSR | S_IRGRP | S_IXGRP ) );
 
     FILE * fp = fopen( "/proc/self/mounts", "r" );
     if( FD_UNLIKELY( !fp ) ) FD_LOG_ERR(( "failed to open `/proc/self/mounts`" ));

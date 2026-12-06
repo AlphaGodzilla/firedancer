@@ -982,11 +982,16 @@ initialize_stacks( config_t const * config ) {
 
     ulong sub_page_cnt[ 1 ] = { 6 };
     ulong sub_cpu_idx [ 1 ] = { stack_cpu_idx };
+    /* Same group readable/writable mode as the workspaces in fd_topo.c (tile
+       stacks are not shared across users today, but one mode for everything
+       created under the hugetlbfs mount avoids surprises), and the same umask
+       clearing so a typical 0022 cannot strip those group bits. */
+    mode_t previous_umask = umask( 0 );
     int err;
     if( FD_UNLIKELY( update_existing ) ) {
-      err = fd_shmem_update_multi( name, FD_SHMEM_HUGE_PAGE_SZ, 1, sub_page_cnt, sub_cpu_idx, S_IRUSR | S_IWUSR ); /* logs details */
+      err = fd_shmem_update_multi( name, FD_SHMEM_HUGE_PAGE_SZ, 1, sub_page_cnt, sub_cpu_idx, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP ); /* logs details */
     } else {
-      err = fd_shmem_create_multi( name, FD_SHMEM_HUGE_PAGE_SZ, 1, sub_page_cnt, sub_cpu_idx, S_IRUSR | S_IWUSR ); /* logs details */
+      err = fd_shmem_create_multi( name, FD_SHMEM_HUGE_PAGE_SZ, 1, sub_page_cnt, sub_cpu_idx, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP ); /* logs details */
     }
     if( FD_UNLIKELY( err && errno==ENOMEM ) ) {
       warn_unknown_files( config, 0UL );
@@ -999,6 +1004,7 @@ initialize_stacks( config_t const * config ) {
                    "consuming memory, or another program on the system is using pages from the same mount.",
                    tile->name, path ));
     } else if( FD_UNLIKELY( err ) ) FD_LOG_ERR(( "fd_shmem_create_multi failed" ));
+    umask( previous_umask );
   }
 
   if( FD_UNLIKELY( seteuid( uid ) ) ) FD_LOG_ERR(( "seteuid() failed (%i-%s)", errno, fd_io_strerror( errno ) ));

@@ -99,12 +99,22 @@ fd_topo_create_workspace( fd_topo_t *      topo,
   ulong sub_page_cnt[ 1 ] = { wksp->page_cnt };
   ulong sub_cpu_idx [ 1 ] = { fd_shmem_cpu_idx( wksp->numa_idx ) };
 
+  /* Workspace files are group readable/writable so that a second process
+     belonging to the same group (for example an arbitrage reader that
+     attaches to the notification workspaces) can open and map them.  The
+     mount directories are opened up the same way in the hugetlbfs
+     configure stage. */
+  /* File creation honors the process umask, which on a typical 0022 would
+     strip the group bits requested below.  Clear it around the create so
+     the mode is taken literally; restore it right after. */
+  mode_t previous_umask = umask( 0 );
   int err;
   if( FD_UNLIKELY( update_existing ) ) {
-    err = fd_shmem_update_multi( name, wksp->page_sz, 1, sub_page_cnt, sub_cpu_idx, S_IRUSR | S_IWUSR ); /* logs details */
+    err = fd_shmem_update_multi( name, wksp->page_sz, 1, sub_page_cnt, sub_cpu_idx, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP ); /* logs details */
   } else {
-    err = fd_shmem_create_multi( name, wksp->page_sz, 1, sub_page_cnt, sub_cpu_idx, S_IRUSR | S_IWUSR ); /* logs details */
+    err = fd_shmem_create_multi( name, wksp->page_sz, 1, sub_page_cnt, sub_cpu_idx, S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP ); /* logs details */
   }
+  umask( previous_umask );
   if( FD_UNLIKELY( err && errno==ENOMEM ) ) return -1;
   else if( FD_UNLIKELY( err ) ) FD_LOG_ERR(( "fd_shmem_create_multi failed" ));
 
