@@ -651,6 +651,10 @@ struct fd_sched {
   ulong                 staged_popcnt_wmk;
   ulong                 txn_pool_free_cnt;
   fd_txn_p_t *          txn_pool;      /* Just a flat array. */
+  ulong *               txn_version;   /* depth 项的 seqlock 版本数组，与 txn_pool 一一对应。偶数表示槽内数据稳定，
+                                           奇数表示写侧正在填。外部读者靠它判断「槽里是否仍是这条记录」。 */
+  fd_sched_txn_publish_fn_t txn_publish_fn;  /* 可空。解析出一笔交易后通知发布方，见 fd_sched_set_txn_publish_hook。 */
+  void *                txn_publish_ctx;      /* 与 txn_publish_fn 成对设置。 */
   fd_sched_txn_info_t * txn_info_pool; /* Just a flat array. */
   fd_sched_mblk_t *     mblk_pool;     /* Just a flat array. */
   ulong                 mblk_pool_free_cnt;
@@ -2143,6 +2147,7 @@ fd_sched_footprint( ulong depth,
   l = FD_LAYOUT_APPEND( l, alignof(fd_sched_block_t),    block_cnt_max*sizeof(fd_sched_block_t)             ); /* block pool */
   l = FD_LAYOUT_APPEND( l, ref_q_align(),                ref_q_footprint( block_cnt_max )                   );
   l = FD_LAYOUT_APPEND( l, alignof(fd_txn_p_t),          depth*sizeof(fd_txn_p_t)                           ); /* txn_pool */
+  l = FD_LAYOUT_APPEND( l, alignof(ulong),               depth*sizeof(ulong)                                ); /* txn_version */
   l = FD_LAYOUT_APPEND( l, alignof(fd_sched_txn_info_t), depth*sizeof(fd_sched_txn_info_t)                  ); /* txn_info_pool */
   l = FD_LAYOUT_APPEND( l, alignof(fd_sched_mblk_t),     depth*sizeof(fd_sched_mblk_t)                      ); /* mblk_pool */
   for( ulong i=0UL; i<FD_SCHED_MAX_STAGING_LANES; i++ ) {
@@ -2215,6 +2220,7 @@ fd_sched_new( void *     mem,
   void *                _bpool         = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_block_t),    block_cnt_max*sizeof(fd_sched_block_t)             );
   void *                _ref_q         = FD_SCRATCH_ALLOC_APPEND( l, ref_q_align(),                ref_q_footprint( block_cnt_max )                   );
   fd_txn_p_t *          _txn_pool      = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_txn_p_t),          depth*sizeof(fd_txn_p_t)                           );
+  ulong *               _txn_version   = FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),               depth*sizeof(ulong)                                );
   fd_sched_txn_info_t * _txn_info_pool = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_txn_info_t), depth*sizeof(fd_sched_txn_info_t)                  );
   fd_sched_mblk_t *     _mblk_pool     = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_mblk_t),     depth*sizeof(fd_sched_mblk_t)                      );
   for( ulong i=0UL; i<FD_SCHED_MAX_STAGING_LANES; i++ ) {
@@ -2230,8 +2236,16 @@ fd_sched_new( void *     mem,
   FD_SCRATCH_ALLOC_FINI( l, fd_sched_align() );
 
   sched->txn_pool      = _txn_pool;
+  sched->txn_version   = _txn_version;
+  fd_memset( _txn_version, 0, depth*sizeof(ulong) ); /* 0 是偶数：读者接入时看到的每个槽都是稳定的空槽。 */
   sched->txn_info_pool = _txn_info_pool;
   sched->mblk_pool     = _mblk_pool;
+
+  /* 发布钩子默认不装：不装就不能回调。验证器启动时不清零工作区（run.c 的
+     initialize_workspaces 省掉清零，复用旧 scratch），因此这里必须显式置空——否则这两个
+     字段可能是上一个进程留下的陈旧指针，解析第一笔交易就会野跳转。 */
+  sched->txn_publish_fn  = NULL;
+  sched->txn_publish_ctx = NULL;
 
   FD_TEST( fd_rdisp_new( _rdisp, depth, block_cnt_max, FD_SCHED_LTHASH_ACCT_EXTRA, fd_rng_ulong( rng ) ) );
 
@@ -2323,6 +2337,7 @@ fd_sched_join( void * mem ) {
   void *           _bpool    = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_block_t),    block_cnt_max*sizeof(fd_sched_block_t)             );
   void *           _ref_q    = FD_SCRATCH_ALLOC_APPEND( l, ref_q_align(),                ref_q_footprint( block_cnt_max )                   );
   /*                        */ FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_txn_p_t),          depth*sizeof(fd_txn_p_t)                           );
+  /*                        */ FD_SCRATCH_ALLOC_APPEND( l, alignof(ulong),               depth*sizeof(ulong)                                );
   /*                        */ FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_txn_info_t), depth*sizeof(fd_sched_txn_info_t)                  );
   /*                        */ FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_sched_mblk_t),     depth*sizeof(fd_sched_mblk_t)                      );
   for( ulong i=0UL; i<FD_SCHED_MAX_STAGING_LANES; i++ ) {
@@ -3739,6 +3754,30 @@ fd_sched_set_lthash_oob_block_max( fd_sched_t * sched, ulong lthash_oob_block_ma
   sched->lthash_oob_block_max = lthash_oob_block_max;
 }
 
+void
+fd_sched_set_txn_publish_hook( fd_sched_t *              sched,
+                               fd_sched_txn_publish_fn_t fn,
+                               void *                    ctx ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  sched->txn_publish_fn  = fn;
+  sched->txn_publish_ctx = ctx;
+}
+
+void
+fd_sched_txn_pool_spec( fd_sched_t * sched,
+                        ulong *      txn_pool_off,
+                        ulong *      stride,
+                        ulong *      depth,
+                        ulong *      txn_version_off ) {
+  FD_TEST( sched->canary==FD_SCHED_MAGIC );
+  FD_TEST( txn_pool_off && stride && depth && txn_version_off );
+  uchar const * base = (uchar const *)sched;
+  *txn_pool_off    = (ulong)( (uchar const *)sched->txn_pool    - base );
+  *txn_version_off = (ulong)( (uchar const *)sched->txn_version - base );
+  *stride          = sizeof(fd_txn_p_t);
+  *depth           = sched->depth;
+}
+
 fd_txn_p_t *
 fd_sched_get_txn( fd_sched_t * sched, ulong txn_idx ) {
   FD_TEST( sched->canary==FD_SCHED_MAGIC );
@@ -4522,6 +4561,13 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
   sched->metrics->alut_serializing_cnt += (uint)serializing;
   sched->txn_pool_free_cnt--;
   fd_txn_p_t * txn_p = sched->txn_pool + txn_idx;
+  /* 发布用的 seqlock 起点。读者按「槽版本 == 记录版本、版本为偶数、前后
+     两次读取一致」判定，而 payload_sz 与 start/end_shred_idx 都写在 payload
+     之前，所以奇数必须先于这一段落下，否则读者会看到「长度已就绪、字节还在
+     写」。写方是这个 tile 自己的单线程，因此只需 load+store，不需要 CAS。 */
+  ulong * txn_ver_cell = sched->txn_version + txn_idx;
+  ulong   txn_ver      = __atomic_load_n( txn_ver_cell, __ATOMIC_RELAXED ) + 1UL; /* 奇：写侧进行中 */
+  __atomic_store_n( txn_ver_cell, txn_ver, __ATOMIC_RELEASE );
   txn_p->payload_sz  = (ushort)pay_sz;
 
   txn_p->start_shred_idx = (ushort)fd_uint_min( shred_split( block, block->fec_buf_boff+sched->fec_buf_soff ), USHORT_MAX ); /* monitoring-only ushorts; saturate under bench shred counts */
@@ -4530,6 +4576,12 @@ fd_sched_parse_txn( fd_sched_t * sched, fd_sched_block_t * block, fd_sched_alut_
 
   fd_memcpy( txn_p->payload, payload, pay_sz );
   fd_memcpy( TXN(txn_p),     txn,     txn_sz );
+  __atomic_store_n( txn_ver_cell, txn_ver+1UL, __ATOMIC_RELEASE ); /* 偶：稳定 */
+
+  /* 槽内内容已稳定，通知发布方。in_slot_idx 取自增前的 txn_parsed_cnt
+     （自增在这一段之后）。 */
+  if( FD_LIKELY( sched->txn_publish_fn ) )
+    sched->txn_publish_fn( sched->txn_publish_ctx, txn_idx, txn_ver+1UL, block->slot, block->txn_parsed_cnt );
   txn_bitset_remove( sched->exec_done_set, txn_idx );
   txn_bitset_remove( sched->sigverify_done_set, txn_idx );
   txn_bitset_remove( sched->poh_mixin_done_set, txn_idx );

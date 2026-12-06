@@ -3990,7 +3990,9 @@ process_rotor_fec( fd_replay_tile_t       * ctx,
     FD_LOG_DEBUG(( "bank (idx=%lu, slot=%lu) refcnt incremented to %lu for sched", bank->idx, sched_fec->slot, bank->refcnt ));
   }
 
+  ctx->publish_stem = stem;
   int ingested = fd_sched_fec_ingest( ctx->sched, sched_fec );
+  ctx->publish_stem = NULL;
   fd_store_fec_data_view_release( ctx->store, data_view );
 
   if( FD_UNLIKELY( !ingested ) ) {
@@ -4518,6 +4520,28 @@ returnable_frag( fd_replay_tile_t *  ctx,
 #undef PROCESS_FEC_SKIP
 #undef PROCESS_FEC_OK
 
+/* 发布一条交易字节引用记录。由 sched 在解析完一笔交易、槽内内容稳定之后
+   回调；stem 只在 ingest 期间有效，由调用方在 ctx->publish_stem 上设置。 */
+static void
+publish_txnref( void * _ctx,
+                ulong  txn_idx,
+                ulong  version,
+                ulong  slot,
+                ulong  in_slot_idx ) {
+  fd_replay_tile_t *   ctx  = (fd_replay_tile_t *)_ctx;
+  fd_stem_context_t *  stem = ctx->publish_stem;
+  fd_replay_out_link_t * out = ctx->txnref_out;
+  if( FD_UNLIKELY( !stem || out->idx==ULONG_MAX ) ) return;
+
+  fd_txnref_t * rec = fd_chunk_to_laddr( out->mem, out->chunk );
+  rec->txn_idx    = txn_idx;
+  rec->version    = version;
+  rec->slot       = slot;
+  rec->in_slot_idx= in_slot_idx;
+  fd_stem_publish( stem, out->idx, slot, out->chunk, sizeof(fd_txnref_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+  out->chunk = fd_dcache_compact_next( out->chunk, sizeof(fd_txnref_t), out->chunk0, out->wmark );
+}
+
 static inline fd_replay_out_link_t
 out1( fd_topo_t const *      topo,
       fd_topo_tile_t const * tile,
@@ -4799,6 +4823,31 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->leader_stats.slot = ULONG_MAX;
   ctx->sched = fd_sched_join( fd_sched_new( sched_mem, ctx->rng, tile->replay.sched_depth, tile->replay.max_live_slots, ctx->max_shreds_per_block, ctx->max_txn_per_slot, fd_topo_tile_name_cnt( topo, "execrp" ) ) );
   FD_TEST( ctx->sched );
+  /* 交易字节引用环是可选的对外通道：生产与 dev 集群的拓扑（`fd_topo_initialize`）都接它，
+     但 `firedancer-dev backtest` 这类自建拓扑不接。缺件是拓扑事实，不是错误——整条关掉并留
+     一行告警，不用 FD_TEST 把那些命令挡在启动之外。 */
+  ulong layout_obj_id  = fd_pod_query_ulong( topo->props, "replay_layout", ULONG_MAX );
+  ulong txnref_link_id = fd_topo_find_tile_out_link( topo, tile, "txnref", 0UL );
+  if( FD_UNLIKELY( layout_obj_id==ULONG_MAX || txnref_link_id==ULONG_MAX ) ) {
+    FD_LOG_WARNING(( "txnref channel disabled: topology provides `replay_layout` object=%d `txnref` link=%d",
+                     layout_obj_id!=ULONG_MAX, txnref_link_id!=ULONG_MAX ));
+  } else {
+    ulong pool_off, stride, depth, ver_off;
+    fd_sched_txn_pool_spec( ctx->sched, &pool_off, &stride, &depth, &ver_off );
+    fd_txn_pool_layout_t * l = (fd_txn_pool_layout_t *)fd_topo_obj_laddr( topo, layout_obj_id );
+    /* 偏移相对工作区基址，也就是 .wksp 文件内的绝对偏移：读者把文件从 0 映射，直接按这个
+       数字定位。相对本对象基址会随对象与池的先后关系变成负值，无符号减法一绕就是天文数字。 */
+    uchar const * wksp_base = (uchar const *)l - topo->objs[ layout_obj_id ].offset;
+    l->txn_pool_off    = (ulong)( (uchar *)ctx->sched + pool_off    - wksp_base );
+    l->txn_version_off = (ulong)( (uchar *)ctx->sched + ver_off     - wksp_base );
+    l->stride          = stride;
+    l->depth           = depth;
+    l->rec_sz          = sizeof(fd_txnref_t);
+    l->_reserved[ 0 ]  = 0UL;
+    l->_reserved[ 1 ]  = 0UL;
+    __atomic_store_n( &l->magic, FD_TXN_POOL_LAYOUT_MAGIC, __ATOMIC_RELEASE ); /* 最后写 magic：读者看到它就可以用 */
+    fd_sched_set_txn_publish_hook( ctx->sched, publish_txnref, ctx );
+  }
 
   ctx->lthash_rec->cnt  = 0UL;
   ctx->lthash_rec->max  = FD_SCHED_LTHASH_START_WRITES_MAX;
@@ -4808,6 +4857,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->execrp_result = fd_topo_obj_laddr( topo, execrp_result_obj_id );
 
   ctx->in_cnt          = tile->in_cnt;
+  ctx->publish_stem    = NULL;
   ctx->execrp_idle_cnt = 0UL;
 
 
@@ -4939,6 +4989,7 @@ unprivileged_init( fd_topo_t const *      topo,
   }
 
   *ctx->epoch_out  = out1( topo, tile, "replay_epoch" ); FD_TEST( ctx->epoch_out->idx!=ULONG_MAX );
+  *ctx->txnref_out = out1( topo, tile, "txnref" ); /* 可选出站：缺席时 idx==ULONG_MAX，见 init 的降级分支 */
   *ctx->replay_out = out1( topo, tile, "replay_out"   ); FD_TEST( ctx->replay_out->idx!=ULONG_MAX );
   *ctx->slot_out   = out1( topo, tile, "replay_slot"  ); FD_TEST( ctx->slot_out->idx!=ULONG_MAX );
   *ctx->rotor_out  = out1( topo, tile, "replay_rotor" );

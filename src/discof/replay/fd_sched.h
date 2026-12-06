@@ -647,6 +647,50 @@ fd_sched_set_lthash_txn_writers_max( fd_sched_t * sched, ulong lthash_txn_writer
 void
 fd_sched_set_lthash_oob_block_max( fd_sched_t * sched, ulong lthash_oob_block_max );
 
+/* fd_sched_txn_publish_fn_t is called by the scheduler once a
+   transaction has been fully copied into its pool slot and the slot's
+   seqlock version has been advanced to the stable (even) value.
+
+   The callback runs inside the parse loop, on the scheduler's own
+   thread, once per transaction.  It must not re-enter the scheduler.
+   The payload itself is not passed: the caller already has shared
+   memory access to the pool.
+
+     txn_idx      pool index of the transaction (stable until the slot
+                  is recycled, which happens once the transaction has
+                  been executed, sigverified and PoH mixed in)
+     version      the stable version value just written; a reader must
+                  compare it against the slot's current version
+     slot         slot the transaction was parsed from
+     in_slot_idx  zero-based position of the transaction within its
+                  block, taken before the block's counter advances */
+
+typedef void (* fd_sched_txn_publish_fn_t)( void * ctx,
+                                            ulong  txn_idx,
+                                            ulong  version,
+                                            ulong  slot,
+                                            ulong  in_slot_idx );
+
+/* fd_sched_set_txn_publish_hook installs a publish callback (or clears
+   it with a NULL fn).  The scheduler never publishes on its own: with no
+   hook installed, the cost is one predictable branch per transaction. */
+void
+fd_sched_set_txn_publish_hook( fd_sched_t *              sched,
+                               fd_sched_txn_publish_fn_t fn,
+                               void *                    ctx );
+
+/* fd_sched_txn_pool_spec reports where the transaction pool and its
+   version array live, as byte offsets from the sched arena base, so an
+   out-of-process reader can locate them in the shared memory segment
+   without duplicating the arena layout arithmetic.  All out params are
+   non-NULL. */
+void
+fd_sched_txn_pool_spec( fd_sched_t * sched,
+                        ulong *      txn_pool_off,
+                        ulong *      stride,
+                        ulong *      depth,
+                        ulong *      txn_version_off );
+
 fd_txn_p_t *
 fd_sched_get_txn( fd_sched_t * sched, ulong txn_idx );
 

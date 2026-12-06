@@ -1,6 +1,7 @@
 #ifndef HEADER_fd_src_discof_replay_fd_replay_tile_private_h
 #define HEADER_fd_src_discof_replay_fd_replay_tile_private_h
 
+#include "fd_replay_tile.h"
 #include "fd_vote_tracker.h"
 #include "../../disco/fd_clock_tile.h"
 #include "../../disco/store/fd_store.h"
@@ -597,6 +598,8 @@ struct fd_replay_tile {
   ulong admin_out_idx;
 
   fd_replay_out_link_t epoch_out[1];
+  fd_replay_out_link_t txnref_out[1]; /* 交易字节引用环：每解析出一笔交易发布一条 32 B 记录 */
+  fd_stem_context_t *    publish_stem; /* 仅在 fd_sched_fec_ingest 调用期间非空 */
 
   /* The rpc tile needs to occasionally own a reference to a live bank.
      Replay needs to know if the rpc as a consumer is enabled so it can

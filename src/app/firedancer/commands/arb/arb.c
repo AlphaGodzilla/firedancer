@@ -463,6 +463,9 @@ arb_accdb_leave( config_t *       config,
      filter   file=<wksp> offset=<n> size=<n>
      link     name=arb_notify kind_id=0 rec_sz=2800 mcache_file=.. mcache_offset=..
               dcache_file=.. dcache_offset=..
+     txnref   name=txnref kind_id=0 rec_sz=32 mcache_file=.. mcache_offset=..
+              dcache_file=.. dcache_offset=..
+     txnlayout file=<wksp> offset=<n>
      banks    file=<wksp> offset=<n>
      accdb    file=<wksp> offset=<n>
      epoch    file=<wksp> offset=<n>
@@ -543,6 +546,38 @@ arb_layout( config_t * config ) {
               dcache_obj->offset );
     }
   }
+
+  /* txnref 环用独立行前缀：crates/fd 的实机用例把所有 `link` 行都当作通知环
+     交给 Subscriber::open，rec_sz=32 会当场失败。字节本体不在环上，读者按
+     txnlayout 找到交易池。 */
+  {
+    char key[ 64 ];
+    FD_TEST( fd_cstr_printf_check( key, sizeof(key), NULL, "txnref.cnt" ) );
+    ulong cnt    = fd_pod_query_ulong( topo->props, key, 1UL );
+    FD_TEST( fd_cstr_printf_check( key, sizeof(key), NULL, "txnref.rec_sz" ) );
+    ulong rec_sz = fd_pod_query_ulong( topo->props, key, ULONG_MAX );
+    if( FD_UNLIKELY( rec_sz==ULONG_MAX ) ) FD_LOG_ERR(( "props `txnref.rec_sz` not found, the running validator was built without the txnref ring" ));
+    for( ulong kind_id=0UL; kind_id<cnt; kind_id++ ) {
+      char mcache_key[ 64 ];
+      char dcache_key[ 64 ];
+      FD_TEST( fd_cstr_printf_check( mcache_key, sizeof(mcache_key), NULL, "txnref.%lu.mcache", kind_id ) );
+      FD_TEST( fd_cstr_printf_check( dcache_key, sizeof(dcache_key), NULL, "txnref.%lu.dcache", kind_id ) );
+      ulong mcache_obj_id = arb_obj_id( topo, mcache_key );
+      ulong dcache_obj_id = arb_obj_id( topo, dcache_key );
+      fd_topo_obj_t const * mcache_obj = &topo->objs[ mcache_obj_id ];
+      fd_topo_obj_t const * dcache_obj = &topo->objs[ dcache_obj_id ];
+      fd_topo_wksp_t const * mcache_wksp = &topo->workspaces[ mcache_obj->wksp_id ];
+      fd_topo_wksp_t const * dcache_wksp = &topo->workspaces[ dcache_obj->wksp_id ];
+      printf( "txnref   name=txnref kind_id=%lu rec_sz=%lu mcache_file=%s mcache_offset=%lu "
+              "dcache_file=%s dcache_offset=%lu\n",
+              kind_id, rec_sz,
+              arb_wksp_file( config, mcache_wksp->page_sz, topo->app_name, mcache_wksp->name ),
+              mcache_obj->offset,
+              arb_wksp_file( config, dcache_wksp->page_sz, topo->app_name, dcache_wksp->name ),
+              dcache_obj->offset );
+    }
+  }
+  arb_layout_obj( config, topo, "txnlayout", "replay_layout" );
 
   arb_layout_obj( config, topo, "banks", "banks" );
 

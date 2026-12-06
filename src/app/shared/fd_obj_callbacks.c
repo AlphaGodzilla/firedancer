@@ -14,6 +14,7 @@
 #include "../../disco/wait_info/fd_wait_info.h"
 #include "../../discof/poh/fd_poh.h"
 #include "../../discof/replay/fd_execrp.h"
+#include "../../discof/replay/fd_replay_tile.h"
 
 #define VAL(name) (__extension__({                                                             \
   ulong __x = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.%s", obj->id, name );      \
@@ -292,6 +293,32 @@ fd_topo_obj_callbacks_t fd_obj_cb_execrp_result = {
   .name      = "execrp_result",
   .footprint = execrp_result_footprint,
   .align     = execrp_result_align,
+};
+
+static ulong
+replay_layout_footprint( fd_topo_t const *     topo FD_FN_UNUSED,
+                         fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return sizeof(fd_txn_pool_layout_t);
+}
+
+static ulong
+replay_layout_align( fd_topo_t const *     topo FD_FN_UNUSED,
+                     fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return alignof(fd_txn_pool_layout_t);
+}
+
+/* 创建即清零：magic==0 是读者理解的「验证器尚未就绪」。 */
+static void
+replay_layout_new( fd_topo_t const *     topo,
+                   fd_topo_obj_t const * obj ) {
+  fd_memset( fd_topo_obj_laddr( topo, obj->id ), 0, sizeof(fd_txn_pool_layout_t) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_replay_layout = {
+  .name      = "replay_layout",
+  .footprint = replay_layout_footprint,
+  .align     = replay_layout_align,
+  .new       = replay_layout_new,
 };
 
 fd_topo_run_tile_t

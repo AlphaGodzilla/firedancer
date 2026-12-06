@@ -21,6 +21,22 @@ static fd_wksp_t * test_wksp;
    root block, TEST_ROOT_SLOT at bank index 1, added as done.  Its
    memory comes from the test workspace and goes back with
    delete_sched. */
+/* 发布钩子在所有用例里都装上：钩子内断言不变式（版本必为偶数且非 0），
+   用例结束时只看计数是否随解析的交易数增长。 */
+static ulong hook_txn_cnt;
+static ulong hook_bad_cnt;
+
+static void
+test_publish_hook( void * ctx,
+                   ulong  txn_idx,
+                   ulong  version,
+                   ulong  slot,
+                   ulong  in_slot_idx ) {
+  (void)ctx; (void)txn_idx; (void)slot; (void)in_slot_idx;
+  hook_txn_cnt++;
+  if( FD_UNLIKELY( !version || (version & 1UL) ) ) hook_bad_cnt++; /* 稳定版本必为偶数且非 0 */
+}
+
 static fd_sched_t *
 new_sched_ext( ulong depth,
                ulong block_cnt_max,
@@ -35,6 +51,7 @@ new_sched_ext( ulong depth,
   fd_sched_t * sched = fd_sched_join( fd_sched_new( mem, rng, depth, block_cnt_max, max_shreds_per_block, max_txn_per_slot, TEST_EXEC_CNT ) );
   FD_TEST( sched );
   fd_sched_block_add_done( sched, 1UL, ULONG_MAX, TEST_ROOT_SLOT );
+  fd_sched_set_txn_publish_hook( sched, test_publish_hook, NULL );
   return sched;
 }
 
@@ -60,7 +77,34 @@ delete_sched( fd_sched_t * sched ) {
    by a cache line or two with the machine target through the duplicate
    account checker. */
 #define TEST_SCHED_PER_SLOT_FOOTPRINT   (9586UL)
-#define TEST_SCHED_DEPTH_STEP_FOOTPRINT (745799680UL)
+#define TEST_SCHED_DEPTH_STEP_FOOTPRINT (746061824UL) /* + 32768*8 for the seqlock version array */
+
+/* 池与版本数组的定位必须落在 arena footprint 内，且 stride 与
+   sizeof(fd_txn_p_t) 一致——外部读者按这三个数解析，错一位就静默读到别人
+   的字节。 */
+static void
+test_sched_txn_pool_spec( void ) {
+  ulong const depth         = 2048UL;
+  ulong const block_cnt_max = 4UL;
+  fd_sched_t * sched = new_sched_ext( depth, block_cnt_max, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT );
+  FD_TEST( sched );
+
+  ulong pool_off, stride, got_depth, ver_off;
+  fd_sched_txn_pool_spec( sched, &pool_off, &stride, &got_depth, &ver_off );
+
+  FD_TEST( stride    == sizeof(fd_txn_p_t) );
+  FD_TEST( got_depth == depth             );
+  FD_TEST( pool_off  < ver_off            ); /* 版本数组紧跟在池之后 */
+  FD_TEST( pool_off  % alignof(fd_txn_p_t) == 0UL );
+  FD_TEST( ver_off   % alignof(ulong)      == 0UL );
+
+  ulong footprint = fd_sched_footprint( depth, block_cnt_max, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT );
+  FD_TEST( pool_off    <  footprint );
+  FD_TEST( pool_off    + depth*stride        <= footprint );
+  FD_TEST( ver_off     + depth*sizeof(ulong) <= footprint );
+
+  delete_sched( sched );
+}
 
 static void
 test_sched_footprint( void ) {
@@ -463,6 +507,67 @@ run_unparseable_residual_case( void ) {
   FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
   FD_TEST( !fd_sched_fec_ingest( sched, fec ) );
   FD_TEST( fd_sched_get_dead_reason( sched, 2UL )==FD_SCHED_DEAD_REASON_UNPARSEABLE_CONTENT );
+
+  while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
+  delete_sched( sched );
+}
+
+/* 没装发布钩子的调度器：解析出交易也不得回调。两个字段必须是 fd_sched_new 显式置空的值，
+   不能靠 scratch 原本是零——验证器启动时不清零工作区（run.c 的 initialize_workspaces 省掉
+   清零，update_existing 直接复用旧内容），复用上一个进程的 scratch 时这里可能是陈旧指针，
+   于是第一笔交易就野跳转。因此本用例先把整块 arena 写脏再 new。 */
+static void
+run_no_publish_hook_case( void ) {
+  static fd_rng_t rng[ 1 ];
+  fd_rng_join( fd_rng_new( rng, 0U, 0UL ) );
+  ulong depth         = FD_SCHED_MIN_DEPTH;
+  ulong block_cnt_max = 4UL;
+  ulong footprint     = fd_sched_footprint( depth, block_cnt_max, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT );
+  FD_TEST( footprint );
+  void * mem = fd_wksp_alloc_laddr( test_wksp, fd_sched_align(), footprint, TEST_WKSP_TAG );
+  FD_TEST( mem );
+  fd_memset( mem, 0xa5, footprint );
+  fd_sched_t * sched = fd_sched_join( fd_sched_new( mem, rng, depth, block_cnt_max, FD_SHRED_BLK_MAX, FD_MAX_TXN_PER_SLOT, TEST_EXEC_CNT ) );
+  FD_TEST( sched );
+  fd_sched_block_add_done( sched, 1UL, ULONG_MAX, TEST_ROOT_SLOT );
+  fd_sched_set_bypass_poh_verify( sched, 1 );
+
+  fd_hash_t start_poh[ 1 ];
+  hash_from_seed( start_poh, 0x7c3e1d90a4b62f58UL );
+  fd_hash_t poh[ 1 ] = { start_poh[ 0 ] };
+  FD_TEST( ingest_ag_component( sched, 2UL, AG_COMP_HEADER, poh, 1, 0 ) );
+  fd_sched_set_poh_params( sched, 2UL, TEST_ROOT_TICK_HEIGHT, TEST_ROOT_TICK_HEIGHT+1UL, start_poh );
+
+  static uchar encoded[ 8192 ] __attribute__((aligned(64)));
+  ulong cursor = encode_txn_batch_header( encoded, 0x3b91c6e24ab75d03UL );
+  cursor += build_shred_test_txn( encoded+cursor );
+
+  fd_store_fec_t store_fec[ 1 ] __attribute__((aligned(alignof(fd_store_fec_t))));
+  fd_memset( store_fec, 0, sizeof(fd_store_fec_t) );
+  store_fec->data_sz       = (uint)cursor;
+  store_fec->shred_sz[ 0 ] = (ushort)cursor; /* 单 shred：记账尺寸必须与 data_sz 一致 */
+  fd_sched_fec_t fec[ 1 ] = {{
+    .bank_idx         = 2UL,
+    .parent_bank_idx  = 1UL,
+    .slot             = TEST_ROOT_SLOT+1UL,
+    .parent_slot      = TEST_ROOT_SLOT,
+    .fec              = store_fec,
+    .data             = encoded,
+    .shred_cnt        = 1U,
+    .is_last_in_batch = 1U,
+  }};
+  FD_TEST( fd_sched_fec_can_ingest( sched, fec ) );
+  FD_TEST( fd_sched_fec_ingest( sched, fec ) );
+
+  ulong before = hook_txn_cnt;
+  for( ulong step=0UL; step<100UL; step++ ) {
+    fd_sched_task_t task[ 1 ];
+    if( !fd_sched_task_next_ready( sched, task ) ) break;
+    if( task->task_type==FD_SCHED_TT_TXN_EXEC ) {
+      fd_sched_task_done( sched, FD_SCHED_TT_TXN_EXEC, task->txn_exec->txn_idx, task->txn_exec->exec_idx, NULL );
+    }
+  }
+  FD_TEST( hook_txn_cnt==before ); /* 没装钩子：解析了交易也不得回调一次 */
 
   while( fd_sched_pruned_block_next( sched )!=ULONG_MAX ) {}
   delete_sched( sched );
@@ -5024,6 +5129,7 @@ main( int     argc,
   FD_TEST( test_wksp );
 
   test_sched_footprint();
+  test_sched_txn_pool_spec();
   run_ag_structure_cases();
   run_many_entries_cases();
   run_interleaved_fec_residual_case();
@@ -5085,6 +5191,12 @@ main( int     argc,
   run_lthash_writer_bound_case( 3 );
   run_lthash_writer_bound_case( 4 );
   run_lthash_writer_bound_full_case();
+  run_no_publish_hook_case();
+
+  /* 所有用例都装了发布钩子：解析过交易就必然被调用过，且每次拿到的版本都是
+     稳定值（偶数、非 0）。放在最后，覆盖全部用例的解析路径。 */
+  FD_TEST( hook_txn_cnt>0UL );
+  FD_TEST( hook_bad_cnt==0UL );
 
   fd_wksp_delete_anonymous( test_wksp );
   FD_LOG_NOTICE(( "pass" ));

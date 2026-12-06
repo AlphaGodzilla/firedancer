@@ -150,6 +150,15 @@ setup_topo_execrp_result( fd_topo_t *  topo,
 }
 
 fd_topo_obj_t *
+setup_topo_replay_layout( fd_topo_t *  topo,
+                          char const * wksp_name ) {
+  fd_topo_obj_t * obj = fd_topob_obj( topo, "replay_layout", wksp_name );
+  fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "replay", 0UL ) ], obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, obj->id, "replay_layout" ) );
+  return obj;
+}
+
+fd_topo_obj_t *
 setup_topo_fec_sets( fd_topo_t *  topo,
                      char const * wksp_name,
                      ulong        sz ) {
@@ -348,6 +357,7 @@ fd_topo_initialize( config_t * config ) {
   fd_topob_wksp( topo, "accdb"  );
   fd_topob_wksp( topo, "execrp" );
   fd_topob_wksp( topo, "arbfilter" );
+  fd_topob_wksp( topo, "txnref"    );
   fd_topob_wksp( topo, "votor" );
   fd_topob_wksp( topo, "sign"   )->core_dump_level = FD_TOPO_CORE_DUMP_LEVEL_NEVER;
   fd_topob_wksp( topo, "admin"  )->core_dump_level = FD_TOPO_CORE_DUMP_LEVEL_NEVER;
@@ -629,6 +639,17 @@ fd_topo_initialize( config_t * config ) {
   }
   FD_TEST( fd_pod_insertf_ulong( topo->props, execrp_tile_cnt, "arb_notify_rp.cnt" ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, sizeof(fd_arbnotify_t), "arb_notify_rp.rec_sz" ) );
+  /* txnref 是交易字节引用环：replay 每解析出一笔交易就发布一条 32 B 记录，
+     字节不进环，读者按记录里的下标去 sched 的 txn_pool 里取。无消费者、
+     无流控，读者落后只丢记录。 */
+  {
+    fd_topo_link_t * link = fd_topob_link( topo, "txnref", "txnref", FD_TXNREF_DEPTH, sizeof(fd_txnref_t), 1UL );
+    link->permit_no_consumers = 1;
+    FD_TEST( fd_pod_insertf_ulong( topo->props, link->mcache_obj_id, "txnref.%lu.mcache", 0UL ) );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, link->dcache_obj_id, "txnref.%lu.dcache", 0UL ) );
+  }
+  FD_TEST( fd_pod_insertf_ulong( topo->props, 1UL,                  "txnref.cnt"    ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, sizeof(fd_txnref_t), "txnref.rec_sz" ) );
   if( FD_LIKELY( config->tiles.gui.enabled ) ) {
     fd_topob_link( topo, "diag_gui", "diag_gui", 4UL, sizeof(fd_diag_system_resources_t), 1UL );
     /**/                 fd_topob_link( topo, "gossip_gui",  "gossip_gui",    256UL,                                    FD_GUI_GOSSIP_BW_MTU,          1UL );
@@ -819,6 +840,7 @@ fd_topo_initialize( config_t * config ) {
   /**/                 fd_topob_tile_out(   topo, "replay",  0UL,                       "replay_slot",   0UL                                                );
   /**/                 fd_topob_tile_out(   topo, "replay",  0UL,                       "replay_rotor",  0UL                                                );
   /**/                 fd_topob_tile_out(   topo, "replay",  0UL,                       "replay_epoch",  0UL                                                );
+  /**/                 fd_topob_tile_out(   topo, "replay",  0UL,                       "txnref",        0UL                                                );
   FOR(execrp_tile_cnt) fd_topob_tile_out(   topo, "replay",  0UL,                       "replay_execrp", i                                                  );
   FOR(execrp_tile_cnt) fd_topob_tile_in (   topo, "replay",  0UL,          "metric_in", "execrp_replay", i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
   if(leader_enabled)  {fd_topob_tile_in (   topo, "replay",  0UL,          "metric_in", "poh_replay",    0UL,          FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );}
@@ -1104,6 +1126,7 @@ fd_topo_initialize( config_t * config ) {
     FD_TEST( fd_pod_insertf_ulong( topo->props, arbf_obj->id, "arbfilter" ) );
   }
   setup_topo_execrp_result( topo, "execrp_replay", execrp_tile_cnt );
+  setup_topo_replay_layout( topo, "replay" );
   FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
   FOR(resolv_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "resolv", i   ) ], banks_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
   if( snapmk_enabled ) {

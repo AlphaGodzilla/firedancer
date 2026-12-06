@@ -322,6 +322,64 @@ struct fd_replay_slot_states {
 };
 typedef struct fd_replay_slot_states fd_replay_slot_states_t;
 
+/* fd_txnref 是交易字节引用环上的一条记录。replay 每解析出一笔交易就发布
+   一条，字节不进环：读者按 txn_idx 去 sched arena 的 txn_pool 里取，靠
+   version 判定槽里是否仍是这笔交易（seqlock）。
+
+     txn_idx      txn_pool 下标
+     version      写侧刚写入的稳定版本号（偶数、非 0）
+     slot         交易所在 slot
+     in_slot_idx  区块内序号 */
+
+/* 字段顺序就是跨进程契约（读者侧镜像在 crates/fd/src/layout.rs）。ADR 0059 定的顺序是
+   slot 在 8、in_slot_idx 在 16、version 在 24；顺序错了读者只会看到大面积 seqlock 冲突，
+   两侧各自的单测都发现不了，只能靠下面的偏移断言把错误挡在编译期。 */
+struct fd_txnref {
+  ulong txn_idx;     /* 0 */
+  ulong slot;        /* 8 */
+  ulong in_slot_idx; /* 16 */
+  ulong version;     /* 24 */
+};
+typedef struct fd_txnref fd_txnref_t;
+
+/* 环深取 4096：不得小于单个 FEC set 能解出的最大交易数 478，且必须是 2 的幂。 */
+#define FD_TXNREF_DEPTH (4096UL)
+
+FD_STATIC_ASSERT( sizeof(fd_txnref_t)==32UL,               txnref_layout );
+FD_STATIC_ASSERT( offsetof(fd_txnref_t,txn_idx)==0UL,   txnref_txn_idx_off );
+FD_STATIC_ASSERT( offsetof(fd_txnref_t,slot)==8UL,      txnref_slot_off );
+FD_STATIC_ASSERT( offsetof(fd_txnref_t,in_slot_idx)==16UL, txnref_in_slot_idx_off );
+FD_STATIC_ASSERT( offsetof(fd_txnref_t,version)==24UL,  txnref_version_off );
+
+/* fd_txn_pool_layout 把「交易池在哪」告诉外部读者。布局只能由验证器在运行
+   时写入：池偏移随配置与代码双重变化，复刻 arena 布局算术等于维护第二份
+   真相。magic 为 0 表示 replay tile 还没写；读者据此重试而不是报错。
+
+   偏移相对工作区基址（= .wksp 文件内的绝对偏移），因此本对象必须与 sched
+   arena 在同一个工作区（都是 `replay` 工作区）。 */
+
+#define FD_TXN_POOL_LAYOUT_MAGIC (0xF17EDA2C74A0B001UL) /* 低 8 位是布局版本 */
+
+struct fd_txn_pool_layout {
+  ulong magic;
+  ulong txn_pool_off;    /* 工作区文件内偏移 */
+  ulong stride;          /* sizeof(fd_txn_p_t) */
+  ulong depth;
+  ulong txn_version_off; /* 工作区文件内偏移 */
+  ulong rec_sz;          /* fd_txnref_t 尺寸 */
+  ulong _reserved[ 2 ];
+};
+typedef struct fd_txn_pool_layout fd_txn_pool_layout_t;
+
+/* 布局对象同样是跨进程契约，偏移断言与读者侧 crates/fd/src/layout.rs 的断言一一对应。 */
+FD_STATIC_ASSERT( sizeof(fd_txn_pool_layout_t)==64UL,                    txn_pool_layout_size );
+FD_STATIC_ASSERT( offsetof(fd_txn_pool_layout_t,magic)==0UL,            txn_pool_layout_magic_off );
+FD_STATIC_ASSERT( offsetof(fd_txn_pool_layout_t,txn_pool_off)==8UL,     txn_pool_layout_pool_off );
+FD_STATIC_ASSERT( offsetof(fd_txn_pool_layout_t,stride)==16UL,          txn_pool_layout_stride_off );
+FD_STATIC_ASSERT( offsetof(fd_txn_pool_layout_t,depth)==24UL,           txn_pool_layout_depth_off );
+FD_STATIC_ASSERT( offsetof(fd_txn_pool_layout_t,txn_version_off)==32UL, txn_pool_layout_ver_off );
+FD_STATIC_ASSERT( offsetof(fd_txn_pool_layout_t,rec_sz)==40UL,          txn_pool_layout_rec_sz_off );
+
 union fd_replay_message {
   fd_replay_slot_completed_t  slot_completed;
   fd_replay_slot_dead_t       slot_dead;
