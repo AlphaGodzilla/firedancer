@@ -23,7 +23,7 @@ const fd_pubkey_t fd_public_program_ids[ FD_PUBLIC_PROGRAM_CNT ] = {
 };
 
 /* 执行表（fd_executor.c 的 fd_native_program_fn_lookup_tbl）之外的原生程序：
-   owner 都是 NativeLoader，指令永不进轨迹，但执行分派不走执行表。 */
+   执行分派不走执行表，配置侧因此要靠这张 id 表把它们挡在过滤器之外。 */
 const fd_pubkey_t fd_native_runtime_program_ids[ FD_NATIVE_RUNTIME_PROGRAM_CNT ] = {
   { .uc = { STAKE_PROG_ID        } }, /* Stake11111111111111111111111111111111111111      */
   { .uc = { STAKE_CONFIG_PROG_ID } }, /* StakeConfig11111111111111111111111111111111      */

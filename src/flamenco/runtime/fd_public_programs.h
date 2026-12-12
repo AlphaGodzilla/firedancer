@@ -6,12 +6,11 @@
 
    这些程序不是套利对象：它们的指令判别符是固定的、与任何池子状态无关，一笔
    交易里它们出现得又极其频繁（每笔 swap 都有几次 token 转账、可能还有建
-   ATA 与 memo）。arbfilter 的指令轨迹因此不记录它们的指令——记下来只会占
-   轨迹格子、拖慢去重与判定。要关注它们改动的账户（例如某个池子的 token
-   account），用热账户表（`fdctl arb filter-set --acct`）。
+   ATA 与 memo）。arbfilter 因此只在配置侧拒绝给它们装规则（`fdctl arb`），
+   运行期不为它们做任何判定——一笔交易里它们的指令只是程序表探测未命中。
 
-   这份表是「公共程序」的唯一出处：运行时的轨迹抓取（fd_execute_instr）与
-   配置侧（fdctl arb filter-set）都用它，避免两边各写一份。 */
+   这份表是「公共程序」的唯一出处：配置侧（`fdctl arb`）用它拒掉不该装的规则，
+   避免两边各写一份。 */
 
 #include "../fd_flamenco_base.h"
 
@@ -48,8 +47,7 @@ fd_pubkey_is_public_program( fd_pubkey_t const * key ) {
 
 /* fd_pubkey_is_native_runtime_program 判断 key 是否是「执行表之外的原生
    程序」：stake、stake config、config、feature、address lookup table、
-   sysvar 与 native loader。它们的 owner 都是 NativeLoader，所以运行时按
-   owner 判据照样把它们的指令排除在轨迹之外；但执行分派不经过
+   sysvar 与 native loader。它们的执行分派不经过
    fd_native_program_fn_lookup_tbl（各自有专用代码路径），
    fd_executor_pubkey_is_native_builtin 因此认不出它们。配置侧没有账户
    owner 可查，只能用这张 id 表补齐，否则配出一条静默永不命中的规则。 */
@@ -63,12 +61,12 @@ fd_pubkey_is_native_runtime_program( fd_pubkey_t const * key ) {
   return 0;
 }
 
-/* 配置侧把「进不了轨迹」的程序拒掉，判据三份合起来等于运行时的 owner/key
-   判据：执行表里的原生 builtin（fd_executor_pubkey_is_native_builtin）、
-   执行表之外的原生程序（fd_pubkey_is_native_runtime_program）、precompile
+/* 配置侧把「不可能是套利对象」的程序拒掉，判据四份：执行表里的原生 builtin
+   （fd_executor_pubkey_is_native_builtin）、执行表之外的原生程序
+   （fd_pubkey_is_native_runtime_program）、precompile
    （fd_executor_lookup_native_precompile_program），再加上本表的公共程序
-   （fd_pubkey_is_public_program）。运行时抓轨迹时按程序账户的实际 owner
-   判断，加第四类时两边要同批改。 */
+   （fd_pubkey_is_public_program）。运行期不做这个判定——这些程序的指令只是
+   程序表探测未命中；加第五类时配置侧与 `fdctl arb` 同批改。 */
 
 FD_PROTOTYPES_END
 

@@ -424,7 +424,9 @@ handle_microblock( fd_execle_tile_t *  ctx,
        易成功」决定是否发布一条记录。计数器口径见 docs/arbfilter-arbnotify-spec.md
        §5.4：stat_prog 按交易计「至少一条指令命中」，stat_trunc 计 hits[] 被 8 条
        上限截断的交易，stat_hit_oor 计位号越界被跳过的实例，stat_txnfail 计「有
-       命中却因交易失败被整条丢弃」的交易。
+       命中却因交易失败被整条丢弃」的交易（含只有越界实例的交易）。对账：发布
+       记录数 = stat_prog − stat_txnfail − 命中实例全因位号越界被跳过、且交易成
+       功的交易数（最后一项不单独计数，正常恒为 0，由 stat_hit_oor 现形）。
 
        该环没有消费者，stem 不为它建立流控，发布不会阻塞本 tile。 */
     ulong arb_hit_cnt = (ulong)txn_out->arb.hit_cnt;

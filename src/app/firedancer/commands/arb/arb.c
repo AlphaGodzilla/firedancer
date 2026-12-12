@@ -94,7 +94,10 @@ arb_print_filter( fd_arbfilter_shmem_t const * filter ) {
     for( ulong j=0UL; j<pfx_cnt; j++ ) {
       fd_arbfilter_pfx_t const * pfx = &filter->pfx[ off + j ];
       printf( "%s", j ? " | " : " rules=" );
-      for( ulong b=0UL; b<(ulong)pfx->len; b++ ) printf( "%02x", (uint)pfx->pfx[ b ] );
+      /* len 同样裸读：prog_set 只写 1..8，越界即视为写方正在替换。 */
+      ulong len = (ulong)pfx->len;
+      if( FD_UNLIKELY( !len || len>FD_ARBFILTER_PFX_SZ_MAX ) ) { printf( " (rule being replaced)" ); continue; }
+      for( ulong b=0UL; b<len; b++ ) printf( "%02x", (uint)pfx->pfx[ b ] );
       /* 三个位号是该指令账户表里的位置，不是交易账户表下标。 */
       printf( ":%u,%u,%u", (uint)pfx->pool_idx, (uint)pfx->mint0_idx, (uint)pfx->mint1_idx );
     }
@@ -102,8 +105,8 @@ arb_print_filter( fd_arbfilter_shmem_t const * filter ) {
   }
 
   /* 四个计数器由 exec tile 在交易结束时折算写入。对账关系：发布记录数 =
-     stat_prog - stat_txnfail - 命中实例全因位号越界被跳过的交易数（最后一项不
-     单独计数，正常情况下恒为 0，由 stat_hit_oor 现形）。 */
+     stat_prog - stat_txnfail - 命中实例全因位号越界被跳过、且交易成功的交易数
+     （最后一项不单独计数，正常情况下恒为 0，由 stat_hit_oor 现形）。 */
   printf( "stat_prog %lu\n",    FD_VOLATILE_CONST( filter->stat_prog    ) );
   printf( "stat_trunc %lu\n",   FD_VOLATILE_CONST( filter->stat_trunc   ) );
   printf( "stat_hit_oor %lu\n", FD_VOLATILE_CONST( filter->stat_hit_oor ) );

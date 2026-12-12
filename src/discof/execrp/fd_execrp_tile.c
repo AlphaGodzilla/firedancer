@@ -250,9 +250,10 @@ publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
      计数器口径（与 docs/arbfilter-arbnotify-spec.md §5.4 一致）：stat_prog 按
      交易累计「至少一条指令命中」（hit_cnt>0 || hits_oor>0）；stat_trunc 累计
      hits[] 被 8 条上限截断的交易；stat_hit_oor 累计位号越界被跳过的实例；
-     stat_txnfail 累计「有命中却因交易失败被整条丢弃」的交易。对账：发布记录数 =
-     stat_prog − stat_txnfail − 命中实例全因位号越界被跳过的交易数（最后一项不
-     单独计数，正常情况下恒为 0，由 stat_hit_oor 现形）。
+     stat_txnfail 累计「有命中却因交易失败被整条丢弃」的交易（含只有越界实例的
+     交易）。对账：发布记录数 = stat_prog − stat_txnfail − 命中实例全因位号越界
+     被跳过、且交易成功的交易数（最后一项不单独计数，正常情况下恒为 0，由
+     stat_hit_oor 现形）。
 
      发布环没有消费者，stem 不为其建立流控，发布不会阻塞本 tile。 */
   ulong arb_hit_cnt = (ulong)ctx->txn_out.arb.hit_cnt;

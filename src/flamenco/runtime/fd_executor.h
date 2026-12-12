@@ -39,10 +39,11 @@ fd_executor_pubkey_is_bpf_loader( fd_pubkey_t const * pubkey );
    native builtin program ids this runtime dispatches itself (vote,
    system, compute budget, zk elgamal, the BPF loaders), 0 otherwise.
 
-   Used by config-time validation: arbfilter's instruction trace records
-   only on-chain (BPF) programs, so a program rule installed on a native
-   builtin would never match.  Precompiles are not in this table, test
-   them with fd_executor_lookup_native_precompile_program. */
+   Used by config-time validation: `fdctl arb` 拒绝在原生内建程序上装规则
+   （它们的指令判别符随运行时升级而变，且没有池子可命中），运行期则不做这个
+   判定——这类程序的指令只是程序表探测未命中。见 discof/arb/fd_arbfilter.h。
+   Precompiles are not in this table, test them with
+   fd_executor_lookup_native_precompile_program. */
 uchar
 fd_executor_pubkey_is_native_builtin( fd_pubkey_t const * pubkey );
 
