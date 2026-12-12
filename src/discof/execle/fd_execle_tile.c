@@ -419,79 +419,46 @@ handle_microblock( fd_execle_tile_t *  ctx,
        in finalize anyway. */
     fd_runtime_commit_txn( ctx->runtime, bank, txn_in, txn_out );
 
-    /* 与 replay 路径一致：提交后判定这笔交易。先按指令轨迹匹配
-       program + instruction_prefix（顶层指令与 CPI 内嵌指令都在轨迹里），
-       没有命中再退回热账户表。命中时按**指令实例**发布账户（每条命中指令一组，
-       实例表记下规则与账户引用段），热账户表命中时是一条实例带全部会被提交的账户；
-       一条记录装得下一笔交易的全部账户，不再分片。未命中路径只有一次原子加；该环没有消费者，stem 不为
-       它建立流控，发布不会阻塞本 tile。 */
-    fd_arbfilter_rule_t arb_rules   [ FD_ARBNOTIFY_RULE_MAX ];
-    fd_arbfilter_hit_t  arb_hits    [ FD_ARBNOTIFY_HIT_MAX  ];
-    uchar               arb_keys    [ FD_ARBNOTIFY_KEY_MAX ][ 32UL ];
-    uchar               arb_indices [ FD_ARBNOTIFY_IDX_MAX  ]; /* 各实例的账户引用 */
-    ulong               arb_rule_cnt = 0UL;
-    ulong               arb_key_cnt  = 0UL;
-    ulong               arb_hit_cnt  = 0UL;
-    ulong               arb_idx_cnt  = 0UL;
-    int                 arb_keys_trunc = 0;
-    ulong               arb_matched  = fd_arbfilter_collect(
-        ctx->arbfilter,
-        (uchar const *)txn_out->accounts.keys, txn_out->accounts.cnt,
-        txn_out->accounts.is_writable,
-        txn_out->accounts.touched,
-        txn_out->accounts.account_acquired,
-        !txn_out->err.txn_err,
-        txn_out->instr_trace.entry,
-        (ulong)txn_out->instr_trace.cnt,
-        txn_out->instr_trace.overflow,
-        arb_rules, &arb_rule_cnt, FD_ARBNOTIFY_RULE_MAX,
-        arb_keys,    &arb_key_cnt, FD_ARBNOTIFY_KEY_MAX,
-        arb_indices, &arb_idx_cnt, FD_ARBNOTIFY_IDX_MAX,
-        arb_hits,    &arb_hit_cnt, FD_ARBNOTIFY_HIT_MAX,
-        &arb_keys_trunc );
+    /* 与 replay 路径一致：命中已在执行阶段累积进 txn_out->arb（见
+       fd_executor_arb_hit），这里只把三个标记折进 shmem 计数器、按「有命中且交
+       易成功」决定是否发布一条记录。计数器口径见 docs/arbfilter-arbnotify-spec.md
+       §5.4：stat_prog 按交易计「至少一条指令命中」，stat_trunc 计 hits[] 被 8 条
+       上限截断的交易，stat_hit_oor 计位号越界被跳过的实例，stat_txnfail 计「有
+       命中却因交易失败被整条丢弃」的交易。
 
-    if( FD_UNLIKELY( txn_out->instr_trace.overflow ) )
-      FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_traceovf, 1UL );
+       该环没有消费者，stem 不为它建立流控，发布不会阻塞本 tile。 */
+    ulong arb_hit_cnt = (ulong)txn_out->arb.hit_cnt;
+    ulong arb_oor     = (ulong)txn_out->arb.hits_oor;
 
-    if( FD_UNLIKELY( arb_matched & ( FD_ARBFILTER_BIT_PROG_PREFIX | FD_ARBFILTER_BIT_HOT_ACCOUNT ) ) ) {
-      if( FD_UNLIKELY( arb_matched & FD_ARBFILTER_BIT_PROG_PREFIX ) ) FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_prog, 1UL );
-      else                                                            FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_acct, 1UL );
-      if( FD_UNLIKELY( arb_matched & FD_ARBFILTER_BIT_PFX_MISS ) )    FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_pfxmiss, 1UL );
+    if( FD_UNLIKELY( arb_hit_cnt || arb_oor ) ) {
+      FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_prog, 1UL );
+      if( FD_UNLIKELY( txn_out->arb.hits_truncated ) ) FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_trunc,   1UL      );
+      if( FD_UNLIKELY( arb_oor ) )                     FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_hit_oor, arb_oor );
 
-      if( FD_UNLIKELY( arb_keys_trunc ) )
-        FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_trunc, 1UL );
-
-      if( FD_UNLIKELY( !arb_key_cnt ) ) {
-        /* 命中但没有任何账户会被提交（例如失败的交易）：禁止发布空记录。 */
-        FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_noacct, 1UL );
-      } else {
+      if( FD_UNLIKELY( txn_out->err.txn_err ) ) {
+        /* 失败的交易没有留下任何账户变化：整条丢弃。0 命中的失败交易不进这个
+           分支，因此不计数。 */
+        FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_txnfail, 1UL );
+      } else if( FD_LIKELY( arb_hit_cnt ) ) {
         fd_txn_t const * arb_txn = TXN( txn );
         uchar const *    arb_sig = arb_txn->signature_cnt ? txn->payload + arb_txn->signature_off : NULL;
-        FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_published, 1UL );
 
-        /* generation 与 fork id 一起构成这笔交易执行时的 fork 坐标：fork 池
-           槽位被复用时 generation 递增，消费者据此判断记录是否已经陈旧。 */
-        fd_arbnotify_fill(
-            fd_chunk_to_laddr( ctx->arb_notify->mem, ctx->arb_notify->chunk ),
-            bank->f.slot, bank->bank_seq,
-            txn_in->index_in_slot,
-            bank->accdb_fork_id.val,
-            fd_accdb_fork_gen( ctx->accdb, bank->accdb_fork_id ),
-            (ushort)arb_matched,
-            arb_sig,
-            (uchar const *)arb_keys, arb_key_cnt,
-            arb_indices, arb_idx_cnt,
-            arb_hits, arb_hit_cnt,
-            arb_rules, arb_rule_cnt,
-            arb_keys_trunc );
+        /* generation 与 fork id 一起构成这笔交易执行时的 fork 坐标；slot 之外
+           没有排序键——读者按到达顺序处理，同 slot 内后写覆盖先写。 */
+        fd_arbnotify_t * rec = fd_chunk_to_laddr( ctx->arb_notify->mem, ctx->arb_notify->chunk );
+        fd_arbnotify_init( rec,
+                           bank->f.slot,
+                           fd_accdb_fork_gen( ctx->accdb, bank->accdb_fork_id ),
+                           bank->accdb_fork_id.val,
+                           arb_sig );
+        fd_memcpy( rec->hits, txn_out->arb.hits, arb_hit_cnt*sizeof(fd_arbnotify_hit_t) );
+        rec->hit_cnt = (uchar)arb_hit_cnt;
 
         fd_stem_publish( stem, ctx->arb_notify->idx, ctx->arb_notify_seq++, ctx->arb_notify->chunk,
                          sizeof(fd_arbnotify_t), 0UL, 0UL, (ulong)fd_frag_meta_ts_comp( fd_tickcount() ) );
         ctx->arb_notify->chunk = fd_dcache_compact_next( ctx->arb_notify->chunk, sizeof(fd_arbnotify_t),
                                                          ctx->arb_notify->chunk0, ctx->arb_notify->wmark );
       }
-    } else {
-      FD_ATOMIC_FETCH_AND_ADD( &ctx->arbfilter->stat_skip, 1UL );
     }
 
     long const txn_end_ticks = fd_tickcount();
@@ -915,6 +882,10 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->arbfilter = fd_arbfilter_join( fd_topo_obj_laddr( topo, arbfilter_obj_id ) );
   if( FD_UNLIKELY( !ctx->arbfilter ) ) FD_LOG_ERR(( "failed to join arbfilter" ));
   FD_TEST( ctx->accdb );
+
+  /* 把过滤器交给执行器：命中判定在 fd_execute_instr 里做（见
+     fd_executor_arb_hit），本 tile 只在交易结束时折算计数器并发布记录。 */
+  ctx->runtime->arbfilter = ctx->arbfilter;
 
   for( ulong i=0UL; i<FD_PACK_MAX_TXN_PER_BUNDLE; i++ ) {
     ctx->txn_in[ i ].bundle.prev_txn_cnt = i;

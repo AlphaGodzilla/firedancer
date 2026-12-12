@@ -38,8 +38,7 @@ extern action_t fd_action_arb;
 /* 命令行上限定义在 fd_action.h（fdctl_shared 层，不依赖 discof），这里
    把它们与 arbfilter 对象的实际容量钉在一起：任何一侧改动都会编译失败。 */
 
-FD_STATIC_ASSERT( FD_ACTION_ARB_PROG_MAX==FD_ARBFILTER_PROG_ENTRY_MAX,   arb_prog_max  );
-FD_STATIC_ASSERT( FD_ACTION_ARB_ACCT_MAX==FD_ARBFILTER_ACCT_ENTRY_MAX,   arb_acct_max  );
+FD_STATIC_ASSERT( FD_ACTION_ARB_RULE_MAX==FD_ARBFILTER_PFX_MAX, arb_rule_max );
 
 /* arb_join_filter 把 arbfilter 工作区按 mode 映射进本进程，返回其中的
    过滤器对象。mode 为 FD_SHMEM_JOIN_MODE_READ_ONLY 时只允许读取。 */
@@ -68,14 +67,13 @@ arb_join_filter( config_t * config,
   return filter;
 }
 
-/* arb_print_filter 打印过滤器当前的配置与统计。stat_ns 保留在对象里但恒为
-   0，打印出来会被读成「匹配耗时 0 ns」，因此不输出。统计由 exec tile 并发
-   累加，这里按 relaxed 语义各读一次，得到的是转储瞬间的近似值。 */
+/* arb_print_filter 打印过滤器当前的配置与统计。统计由 exec tile 并发累加，
+   这里按 relaxed 语义各读一次，得到的是转储瞬间的近似值。 */
 
 static void
 arb_print_filter( fd_arbfilter_shmem_t const * filter ) {
   printf( "version   %lu\n", filter->version );
-  printf( "programs  %lu / %lu entries, prefixes %lu / %lu\n",
+  printf( "programs  %lu / %lu entries, rules %lu / %lu\n",
           filter->prog_cnt, FD_ARBFILTER_PROG_ENTRY_MAX,
           filter->pfx_cnt,  FD_ARBFILTER_PFX_MAX );
   for( ulong i=0UL; i<FD_ARBFILTER_PROG_SLOT_MAX; i++ ) {
@@ -88,54 +86,28 @@ arb_print_filter( fd_arbfilter_shmem_t const * filter ) {
       printf( " (no rules installed)\n" );
       continue;
     }
-    /* 表是从共享内存里裸读的（诊断工具不加 seqlock 保护），前缀坐标可能是
-       写方替换中的中间值：越界的坐标按「没有前缀」打印，不跟着它读内存。 */
+    /* 表是从共享内存里裸读的（诊断工具不加 seqlock 保护），规则坐标可能是写
+       方替换中的中间值：越界的坐标按「没有规则」打印，不跟着它读内存。 */
     ulong off     = (ulong)prog->pfx_off;
     ulong pfx_cnt = (ulong)prog->pfx_cnt;
-    if( FD_UNLIKELY( off + pfx_cnt > FD_ARBFILTER_PFX_MAX ) ) { printf( " (prefixes being replaced)\n" ); continue; }
+    if( FD_UNLIKELY( off + pfx_cnt > FD_ARBFILTER_PFX_MAX ) ) { printf( " (rules being replaced)\n" ); continue; }
     for( ulong j=0UL; j<pfx_cnt; j++ ) {
       fd_arbfilter_pfx_t const * pfx = &filter->pfx[ off + j ];
       printf( "%s", j ? " | " : " rules=" );
       for( ulong b=0UL; b<(ulong)pfx->len; b++ ) printf( "%02x", (uint)pfx->pfx[ b ] );
-      /* 位图按「该指令的第 i 个账户」打印成下标列表，比一位十六进制好读。 */
-      printf( " accounts=" );
-      if( FD_UNLIKELY( !pfx->bitmap ) ) printf( "none" );
-      else {
-        int first = 1;
-        for( ulong b=0UL; b<64UL; b++ ) {
-          if( !( pfx->bitmap & (1UL<<b) ) ) continue;
-          printf( "%s%lu", first ? "" : ",", b );
-          first = 0;
-        }
-      }
+      /* 三个位号是该指令账户表里的位置，不是交易账户表下标。 */
+      printf( ":%u,%u,%u", (uint)pfx->pool_idx, (uint)pfx->mint0_idx, (uint)pfx->mint1_idx );
     }
     printf( "\n" );
   }
 
-  printf( "accounts  %lu / %lu entries\n", filter->acct_cnt, FD_ARBFILTER_ACCT_ENTRY_MAX );
-  for( ulong i=0UL; i<FD_ARBFILTER_ACCT_SLOT_MAX; i++ ) {
-    if( !filter->acct[ i ].used ) continue;
-    FD_BASE58_ENCODE_32_BYTES( filter->acct[ i ].key, acct_b58 );
-    printf( "  [%lu] %s\n", i, acct_b58 );
-  }
-
-  /* 三个计数器按交易互斥累加，恒有 stat_prog + stat_acct + stat_skip ==
-     执行过的交易数；命中的交易再分两类，stat_prog + stat_acct ==
-     stat_published + stat_noacct 恒成立（stat_noacct 是命中但没有任何账户会
-     被提交、因而没有发布记录的交易）。stat_pfxmiss、stat_bm_oor 与
-     stat_traceovf 是诊断用的：分别说明程序配上了但前缀对不上、规则位图要求
-     的账户下标超出这笔交易的账户表、指令轨迹溢出被截断。 */
-  printf( "stat_prog %lu\n",      FD_VOLATILE_CONST( filter->stat_prog ) );
-  printf( "stat_pfxmiss %lu\n",   FD_VOLATILE_CONST( filter->stat_pfxmiss ) );
-  /* 规则位图要求的账户下标 >= 这笔交易的账户数：位图与指令账户布局对不上。 */
-  printf( "stat_bm_oor %lu\n",    FD_VOLATILE_CONST( filter->stat_bm_oor ) );
-  printf( "stat_acct %lu\n",      FD_VOLATILE_CONST( filter->stat_acct ) );
-  printf( "stat_skip %lu\n",      FD_VOLATILE_CONST( filter->stat_skip ) );
-  printf( "stat_published %lu\n", FD_VOLATILE_CONST( filter->stat_published ) );
-  printf( "stat_noacct %lu\n",    FD_VOLATILE_CONST( filter->stat_noacct ) );
-  printf( "stat_traceovf %lu\n",  FD_VOLATILE_CONST( filter->stat_traceovf ) );
-  /* 账户列表装不下一条记录（64 个槽）的交易笔数：这些记录带 TRUNCATED 位。 */
-  printf( "stat_trunc %lu\n",     FD_VOLATILE_CONST( filter->stat_trunc ) );
+  /* 四个计数器由 exec tile 在交易结束时折算写入。对账关系：发布记录数 =
+     stat_prog - stat_txnfail - 命中实例全因位号越界被跳过的交易数（最后一项不
+     单独计数，正常情况下恒为 0，由 stat_hit_oor 现形）。 */
+  printf( "stat_prog %lu\n",    FD_VOLATILE_CONST( filter->stat_prog    ) );
+  printf( "stat_trunc %lu\n",   FD_VOLATILE_CONST( filter->stat_trunc   ) );
+  printf( "stat_hit_oor %lu\n", FD_VOLATILE_CONST( filter->stat_hit_oor ) );
+  printf( "stat_txnfail %lu\n", FD_VOLATILE_CONST( filter->stat_txnfail ) );
 }
 
 static void
@@ -184,175 +156,156 @@ arb_decode_prefix( char const * hex,
   return (uchar)byte_cnt;
 }
 
-/* arb_decode_pubkey 解一个 `base58` 地址（不含任何后缀）。地址里出现 `:`
-   说明调用方还在用旧的 `:tag` 写法：tag 已经随过滤结构一起删除，直接报错，
-   不做静默忽略。 */
+/* arb_decode_positions 把 `--prog <addr>:<hex>:<pool>,<mint0>,<mint1>` 的三个
+   位号解出来。三个位号都是**该指令账户表里的位置**（0..254），不是交易账户表
+   下标：同一个池在不同交易里落在交易账户表第几位各不相同，规则里能写的只有前者。
+
+   三项必填、缺一不可：只订阅同时带池与两个 mint 的指令。重复位号合法（指令里
+   同一个账户出现在多个位置时），运行时按位置各取一次。 */
 
 static void
-arb_decode_pubkey( char const * val,
-                   char const * flag,
-                   uchar        out[ 32UL ] ) {
-  ulong len = strlen( val );
-  if( FD_UNLIKELY( len>=FD_BASE58_ENCODED_32_SZ || strchr( val, ':' ) ) )
-    FD_LOG_ERR(( "%s: invalid base58 public key `%s`", flag, val ));
-  if( FD_UNLIKELY( !fd_base58_decode_32( val, out ) ) )
-    FD_LOG_ERR(( "%s: invalid base58 public key `%s`", flag, val ));
-}
-
-/* arb_decode_accounts 把 `--prog <addr>:<prefix>:<idx,idx,...>` 的账户下标列表
-   解成一个 u64 位图：每个下标是一条指令内的账户序号（0..63，位图只有 64 位），
-   重复下标只置一次。空列表、空元素、非十进制、越界一律报错——位图配错意味着
-   要关注的账户被悄悄漏掉，不能靠猜。
-
-   语义提醒：位图不做提交判据过滤。只读账户、执行期没被改动的账户，只要配在
-   位图里就会被发布，读账户的一方自己决定怎么用。 */
-
-static ulong
-arb_decode_accounts( char const * list,
-                     char const * val ) {
-  if( FD_UNLIKELY( !*list ) )
-    FD_LOG_ERR(( "--prog: `%s` has an empty account list after the second `:`", val ));
-
-  ulong bitmap = 0UL;
+arb_decode_positions( char const * list,
+                      char const * val,
+                      uchar        out[ 3UL ] ) {
   char const * p = list;
-  for(;;) {
+  for( ulong i=0UL; i<3UL; i++ ) {
     if( FD_UNLIKELY( *p<'0' || *p>'9' ) )
-      FD_LOG_ERR(( "--prog: `%s` account list must be comma separated decimals", val ));
+      FD_LOG_ERR(( "--prog: `%s` needs exactly three comma separated positions "
+                   "<pool>,<mint0>,<mint1>", val ));
     ulong idx = 0UL;
     while( *p>='0' && *p<='9' ) {
       idx = idx*10UL + (ulong)( *p-'0' );
-      if( FD_UNLIKELY( idx>=64UL ) )
-        FD_LOG_ERR(( "--prog: `%s` account index `%lu` is out of range 0..63", val, idx ));
+      if( FD_UNLIKELY( idx>FD_ARBFILTER_POSITION_MAX ) )
+        FD_LOG_ERR(( "--prog: `%s` position %lu is out of range 0..%lu",
+                     val, idx, FD_ARBFILTER_POSITION_MAX ));
       p++;
     }
-    bitmap |= 1UL<<idx;
-    if( !*p ) break;
-    if( FD_UNLIKELY( *p!=',' ) )
-      FD_LOG_ERR(( "--prog: `%s` account list must be comma separated decimals", val ));
-    p++;
-    if( FD_UNLIKELY( !*p ) )
-      FD_LOG_ERR(( "--prog: `%s` has an empty account index", val ));
+    out[ i ] = (uchar)idx;
+    if( i<2UL ) {
+      if( FD_UNLIKELY( *p!=',' ) )
+        FD_LOG_ERR(( "--prog: `%s` needs exactly three comma separated positions "
+                     "<pool>,<mint0>,<mint1>", val ));
+      p++;
+    }
   }
-  return bitmap;
+  if( FD_UNLIKELY( *p ) )
+    FD_LOG_ERR(( "--prog: `%s` has trailing bytes after the three positions", val ));
+}
+
+/* arb_prog_slot 在输入项数组里为 key 找槽位，没有就追加一个。同一个程序可以
+   出现多次来挂多条规则，规则最终按程序归并成一条 fd_arbfilter_prog_ent_t。 */
+
+static ulong
+arb_prog_slot( fd_arbfilter_prog_ent_t * prog,
+               ulong                     prog_cnt,
+               uchar const *             key ) {
+  for( ulong j=0UL; j<prog_cnt; j++ )
+    if( !memcmp( prog[ j ].key, key, 32UL ) ) return j;
+  return prog_cnt;
 }
 
 static void
 arb_filter_set( args_t *   args,
                 config_t * config ) {
-  if( FD_UNLIKELY( !args->arb.prog_cnt && !args->arb.acct_cnt ) )
-    FD_LOG_ERR(( "filter-set requires at least one --prog or --acct" ));
+  if( FD_UNLIKELY( !args->arb.prog_cnt ) )
+    FD_LOG_ERR(( "filter-set requires at least one --prog" ));
 
-  /* 命令行只记字符串指针，解码与校验在这里做：任何一条非法，两张表都还
+  /* 命令行只记字符串指针，解码与校验在这里做：任何一条非法，运行中的表都还
      没动。 */
 
-  uchar (*acct_keys)[ 32UL ] = NULL;
-  if( args->arb.acct_cnt ) {
-    acct_keys = (uchar (*)[32UL])malloc( args->arb.acct_cnt*32UL );
-    if( FD_UNLIKELY( !acct_keys ) ) FD_LOG_ERR(( "out of memory" ));
-    for( ulong i=0UL; i<args->arb.acct_cnt; i++ )
-      arb_decode_pubkey( args->arb.acct[ i ], "--acct", acct_keys[ i ] );
-  }
+  /* 一次最多这么多个程序条目；规则条数由 args 的上限约束。 */
+  fd_arbfilter_prog_ent_t * prog = (fd_arbfilter_prog_ent_t *)
+      calloc( FD_ARBFILTER_PROG_ENTRY_MAX, sizeof(fd_arbfilter_prog_ent_t) );
+  if( FD_UNLIKELY( !prog ) ) FD_LOG_ERR(( "out of memory" ));
+  ulong prog_cnt = 0UL;
 
-  fd_arbfilter_prog_ent_t * prog      = NULL;
-  ulong                     prog_cnt  = 0UL;
-  if( args->arb.prog_cnt ) {
-    prog = (fd_arbfilter_prog_ent_t *)calloc( args->arb.prog_cnt, sizeof(fd_arbfilter_prog_ent_t) );
-    if( FD_UNLIKELY( !prog ) ) FD_LOG_ERR(( "out of memory" ));
+  /* 参数形状：<base58>:<hex-prefix>:<pool>,<mint0>,<mint1>。前缀与三个位号都
+     必填；同一个程序重复出现就是给它多挂一条规则。 */
+  for( ulong i=0UL; i<args->arb.prog_cnt; i++ ) {
+    char const * val = args->arb.prog[ i ];
 
-    /* 参数形状：<base58>:<hex-prefix>[:<idx,idx,...>]。同一个程序可以重复出现
-       来挂多条规则（不同指令或不同的账户集合）；每个程序至少一条。账户列表
-       省略时位图全 0——那条规则命中后没有账户可发布，只能当统计用。 */
-    for( ulong i=0UL; i<args->arb.prog_cnt; i++ ) {
-      char const * val = args->arb.prog[ i ];
+    char const * c1 = strchr( val, ':' );
+    if( FD_UNLIKELY( !c1 ) )
+      FD_LOG_ERR(( "--prog: `%s` needs an instruction prefix and three positions, e.g. "
+                   "<address>:f8c69e91e17587c8:0,6,7", val ));
+    char const * c2 = strchr( c1+1, ':' );
+    if( FD_UNLIKELY( !c2 ) )
+      FD_LOG_ERR(( "--prog: `%s` needs three positions after the prefix, e.g. "
+                   "<address>:f8c69e91e17587c8:0,6,7", val ));
+    if( FD_UNLIKELY( strchr( c2+1, ':' ) ) )
+      FD_LOG_ERR(( "--prog: `%s` has more than two `:` separators", val ));
 
-      char const * c1 = strchr( val, ':' );
-      if( FD_UNLIKELY( !c1 ) )
-        FD_LOG_ERR(( "--prog: `%s` needs an instruction prefix, e.g. <address>:07:0,1,2", val ));
-      char const * c2 = strchr( c1+1, ':' );
-      if( FD_UNLIKELY( c2 && strchr( c2+1, ':' ) ) )
-        FD_LOG_ERR(( "--prog: `%s` has more than two `:` separators", val ));
+    /* 公钥：第一个冒号之前的那一段。 */
+    ulong key_len = (ulong)( c1-val );
+    if( FD_UNLIKELY( key_len>=FD_BASE58_ENCODED_32_SZ ) )
+      FD_LOG_ERR(( "--prog: invalid base58 public key `%s`", val ));
+    char encoded[ FD_BASE58_ENCODED_32_SZ ];
+    memcpy( encoded, val, key_len );
+    encoded[ key_len ] = '\0';
 
-      /* 公钥：两个冒号之前的那一段。 */
-      ulong key_len = (ulong)( c1-val );
-      if( FD_UNLIKELY( key_len>=FD_BASE58_ENCODED_32_SZ ) )
-        FD_LOG_ERR(( "--prog: invalid base58 public key `%s`", val ));
-      char encoded[ FD_BASE58_ENCODED_32_SZ ];
-      memcpy( encoded, val, key_len );
-      encoded[ key_len ] = '\0';
+    uchar key[ 32UL ];
+    if( FD_UNLIKELY( !fd_base58_decode_32( encoded, key ) ) )
+      FD_LOG_ERR(( "--prog: invalid base58 public key `%s`", val ));
 
-      uchar key[ 32UL ];
-      if( FD_UNLIKELY( !fd_base58_decode_32( encoded, key ) ) )
-        FD_LOG_ERR(( "--prog: invalid base58 public key `%s`", val ));
+    /* 程序表里只该出现链上三方程序。三类程序永远不会命中，这里直接拒绝，免得
+       配出一条静默永不命中的规则：原生 builtin、签名 precompile、官方公共程序
+       （token / token-2022 / ATA / memo）。 */
+    if( FD_UNLIKELY( fd_executor_pubkey_is_native_builtin( (fd_pubkey_t const *)key ) ||
+                     fd_pubkey_is_native_runtime_program( (fd_pubkey_t const *)key ) ) )
+      FD_LOG_ERR(( "--prog: `%s` is a native program (system, compute budget, vote, stake, "
+                   "config, feature, loader, address lookup table, zk-elgamal, sysvar); it never "
+                   "hits the filter", val ));
+    if( FD_UNLIKELY( fd_executor_lookup_native_precompile_program( (fd_pubkey_t const *)key ) ) )
+      FD_LOG_ERR(( "--prog: `%s` is a signature precompile; it never hits the filter", val ));
+    if( FD_UNLIKELY( fd_pubkey_is_public_program( (fd_pubkey_t const *)key ) ) )
+      FD_LOG_ERR(( "--prog: `%s` is an official SPL program (token, token-2022, associated token "
+                   "account, memo); it never hits the filter", val ));
 
-      /* 轨迹只记链上三方程序的指令。三类程序永远进不了轨迹，这里直接拒绝，
-         免得配出一条静默永不命中的规则。 */
-      if( FD_UNLIKELY( fd_executor_pubkey_is_native_builtin( (fd_pubkey_t const *)key ) ||
-                       fd_pubkey_is_native_runtime_program( (fd_pubkey_t const *)key ) ) )
-        FD_LOG_ERR(( "--prog: `%s` is a native program (system, compute budget, vote, stake, "
-                     "config, feature, loader, address lookup table, zk-elgamal, sysvar); its "
-                     "instructions are not traced. Watch the accounts it touches with --acct "
-                     "instead", val ));
-      if( FD_UNLIKELY( fd_executor_lookup_native_precompile_program( (fd_pubkey_t const *)key ) ) )
-        FD_LOG_ERR(( "--prog: `%s` is a signature precompile; its instructions are not traced. "
-                     "Watch the accounts it touches with --acct instead", val ));
-      if( FD_UNLIKELY( fd_pubkey_is_public_program( (fd_pubkey_t const *)key ) ) )
-        FD_LOG_ERR(( "--prog: `%s` is an official SPL program (token, token-2022, associated token "
-                     "account, memo); its instructions are not traced. Watch the accounts it "
-                     "touches with --acct instead", val ));
-
-      ulong slot = prog_cnt;
-      for( ulong j=0UL; j<prog_cnt; j++ )
-        if( FD_UNLIKELY( !memcmp( prog[ j ].key, key, 32UL ) ) ) { slot = j; break; }
-      if( FD_UNLIKELY( slot==prog_cnt ) ) {
-        if( FD_UNLIKELY( prog_cnt>=FD_ARBFILTER_PROG_ENTRY_MAX ) )
-          FD_LOG_ERR(( "--prog accepts at most %lu distinct programs", FD_ARBFILTER_PROG_ENTRY_MAX ));
-        memcpy( prog[ slot ].key, key, 32UL );
-        prog_cnt++;
-      }
-
-      if( FD_UNLIKELY( (ulong)prog[ slot ].pfx_cnt>=FD_ARBFILTER_PFX_PER_PROG_MAX ) )
-        FD_LOG_ERR(( "--prog: `%s` has more than %lu rules per program", val, FD_ARBFILTER_PFX_PER_PROG_MAX ));
-
-      /* 指令前缀：两个冒号之间（或到行尾）的那一段十六进制。 */
-      ulong hex_len = c2 ? (ulong)( c2-c1-1 ) : strlen( c1+1 );
-      if( FD_UNLIKELY( !hex_len ) )
-        FD_LOG_ERR(( "--prog: `%s` has an empty instruction prefix", val ));
-      if( FD_UNLIKELY( hex_len>2UL*FD_ARBFILTER_PFX_SZ_MAX ) )
-        FD_LOG_ERR(( "--prog: `%s` prefix must be 1..%lu bytes", val, FD_ARBFILTER_PFX_SZ_MAX ));
-      char hex[ 2UL*FD_ARBFILTER_PFX_SZ_MAX + 1UL ];
-      memcpy( hex, c1+1, hex_len );
-      hex[ hex_len ] = '\0';
-
-      ulong   rule = (ulong)prog[ slot ].pfx_cnt;
-      uchar * pfx  = prog[ slot ].pfx_data[ rule ];
-      prog[ slot ].pfx_len   [ rule ] = arb_decode_prefix( hex, val, "--prog", pfx );
-      prog[ slot ].pfx_bitmap[ rule ] = c2 ? arb_decode_accounts( c2+1, val ) : 0UL;
-      prog[ slot ].pfx_cnt++;
+    ulong slot = arb_prog_slot( prog, prog_cnt, key );
+    if( FD_UNLIKELY( slot==prog_cnt ) ) {
+      if( FD_UNLIKELY( prog_cnt>=FD_ARBFILTER_PROG_ENTRY_MAX ) )
+        FD_LOG_ERR(( "--prog accepts at most %lu distinct programs", FD_ARBFILTER_PROG_ENTRY_MAX ));
+      memcpy( prog[ slot ].key, key, 32UL );
+      prog_cnt++;
     }
+    if( FD_UNLIKELY( (ulong)prog[ slot ].pfx_cnt>=FD_ARBFILTER_PFX_PER_PROG_MAX ) )
+      FD_LOG_ERR(( "--prog: `%s` gives its program more than %lu rules",
+                   val, FD_ARBFILTER_PFX_PER_PROG_MAX ));
+
+    /* 指令前缀：两个冒号之间那一段十六进制。 */
+    ulong hex_len = (ulong)( c2-c1-1 );
+    if( FD_UNLIKELY( !hex_len ) )
+      FD_LOG_ERR(( "--prog: `%s` has an empty instruction prefix", val ));
+    if( FD_UNLIKELY( hex_len>2UL*FD_ARBFILTER_PFX_SZ_MAX ) )
+      FD_LOG_ERR(( "--prog: `%s` prefix must be 1..%lu bytes", val, FD_ARBFILTER_PFX_SZ_MAX ));
+    char hex[ 2UL*FD_ARBFILTER_PFX_SZ_MAX + 1UL ];
+    memcpy( hex, c1+1, hex_len );
+    hex[ hex_len ] = '\0';
+
+    ulong rule = (ulong)prog[ slot ].pfx_cnt;
+    uchar positions[ 3UL ];
+    arb_decode_positions( c2+1, val, positions );
+
+    prog[ slot ].pfx_len   [ rule ] = arb_decode_prefix( hex, val, "--prog", prog[ slot ].pfx_data[ rule ] );
+    prog[ slot ].pool_idx  [ rule ] = positions[ 0 ];
+    prog[ slot ].mint0_idx [ rule ] = positions[ 1 ];
+    prog[ slot ].mint1_idx [ rule ] = positions[ 2 ];
+    prog[ slot ].pfx_cnt++;
   }
 
   fd_arbfilter_shmem_t * filter = arb_join_filter( config, FD_SHMEM_JOIN_MODE_READ_WRITE );
 
-  /* 两张表各自独立：只替换调用方给出的那张，另一张保持原样，这样配置
-     程序 id 与配置热账户互不干扰。exec tile 可以在替换期间继续匹配，
-     读到写入中的表时按未命中处理。 */
-  if( args->arb.prog_cnt ) {
-    if( FD_UNLIKELY( fd_arbfilter_prog_set( filter, prog_cnt, prog ) ) )
-      FD_LOG_ERR(( "failed to install %lu program entries", prog_cnt ));
-  }
-  if( args->arb.acct_cnt ) {
-    if( FD_UNLIKELY( fd_arbfilter_acct_set( filter, args->arb.acct_cnt, (uchar const (*)[32UL])acct_keys ) ) )
-      FD_LOG_ERR(( "failed to install %lu hot accounts", args->arb.acct_cnt ));
-  }
+  /* 整表替换：programs 与 rules 一起换，不存在「只换一半」的状态。exec tile 可
+     以在替换期间继续匹配，读到正在写入的表时按未命中处理。 */
+  if( FD_UNLIKELY( fd_arbfilter_prog_set( filter, prog_cnt, prog ) ) )
+    FD_LOG_ERR(( "failed to install %lu program entries", prog_cnt ));
 
   printf( "version   %lu\n", filter->version );
-  printf( "programs  %lu / %lu entries, prefixes %lu / %lu\n",
+  printf( "programs  %lu / %lu entries, rules %lu / %lu\n",
           filter->prog_cnt, FD_ARBFILTER_PROG_ENTRY_MAX,
           filter->pfx_cnt,  FD_ARBFILTER_PFX_MAX );
-  printf( "accounts  %lu / %lu entries\n", filter->acct_cnt, FD_ARBFILTER_ACCT_ENTRY_MAX );
 
   free( prog );
-  free( acct_keys );
 }
 
 /* arb_print_prefix 打印数据区的前 64 字节十六进制，便于人工确认账户内容
@@ -750,52 +703,30 @@ arb_watch_ring_add( fd_topo_t *        topo,
   }
 }
 
-/* arb_watch_rule_txt 把实例的规则归属打成文本：none 表示来自热账户表。 */
-
-static void
-arb_watch_rule_txt( char  txt[ static 16UL ],
-                    ulong rule_idx ) {
-  if( rule_idx==(ulong)FD_ARBFILTER_KEY_RULE_NONE ) fd_cstr_printf( txt, 16UL, NULL, "none" );
-  else                                             fd_cstr_printf( txt, 16UL, NULL, "%lu", rule_idx );
-}
-
-/* arb_watch_print 打印一条实例里的第 at 个账户；--keys-only 时不读账户数据。
-   账户从记录自带的 fork 读，因此读到的是那笔交易执行时看到的那条链上的账户。 */
+/* arb_watch_print 打印一条三元组里的第 at 个地址（0=池、1/2=两个 mint），
+   --keys-only 时不读账户数据。账户从记录自带的 fork 读，因此读到的是那笔交易
+   执行时看到的那条链上的账户。 */
 
 static void
 arb_watch_print( arb_accdb_ro_t *       ro,
                  fd_arbnotify_t const * rec,
-                 fd_arbfilter_hit_t const * hit,
-                 ulong                  idx_off,
                  ulong                  hit_idx,
                  ulong                  at ) {
-  /* 引用表的字节来自共享内存、上限 255，而账户表只有 key_cnt 格：最后一跳必须
-     自己截断（与 crates/fd 的 `table.get()` 同口径），否则异构建的记录会让这里
-     读到记录之外。 */
-  ulong key_idx = (ulong)rec->indices[ idx_off + at ];
-  ulong key_cnt = fd_ulong_min( (ulong)rec->key_cnt, (ulong)FD_ARBNOTIFY_KEY_MAX );
-  if( FD_UNLIKELY( key_idx>=key_cnt ) ) {
-    printf( "  account slot=%lu order=%lu bank=%lu fork=%u bits=0x%x hit=%lu key=<index %lu out of %lu>\n",
-            rec->slot, rec->order_key, rec->bank_seq, (uint)rec->accdb_fork_id,
-            (uint)rec->matched, hit_idx, key_idx, key_cnt );
-    return;
-  }
-  FD_BASE58_ENCODE_32_BYTES( rec->keys[ key_idx ], key_b58 );
-  /* 归属：rule 下标指向同一行打印的 rules=，none 表示来自热账户表。 */
-  char rule_txt[ 16UL ];
-  arb_watch_rule_txt( rule_txt, (ulong)hit->rule_idx );
-  printf( "  account slot=%lu order=%lu bank=%lu fork=%u bits=0x%x hit=%lu rule=%s key=%s",
-          rec->slot, rec->order_key, rec->bank_seq, (uint)rec->accdb_fork_id,
-          (uint)rec->matched, hit_idx, rule_txt, key_b58 );
+  uchar const * key = at==0UL ? rec->hits[ hit_idx ].pool  :
+                      at==1UL ? rec->hits[ hit_idx ].mint0 :
+                                rec->hits[ hit_idx ].mint1;
+  FD_BASE58_ENCODE_32_BYTES( key, key_b58 );
+  static char const * names[ 3UL ] = { "pool ", "mint0", "mint1" };
+  printf( "  %s=%s", names[ at ], key_b58 );
   if( arb_watch_keys_only ) { printf( "\n" ); return; }
 
-  fd_accdb_fork_id_t fork_id = { .val = rec->accdb_fork_id };
+  fd_accdb_fork_id_t fork_id = { .val = rec->fork_id };
 
   uchar owner[ 32UL ];
   ulong lamports   = 0UL;
   ulong data_len   = 0UL;
   int   executable = 0;
-  int   res = fd_accdb_read_one_nocache( ro->accdb, fork_id, rec->keys[ key_idx ],
+  int   res = fd_accdb_read_one_nocache( ro->accdb, fork_id, key,
                                          &lamports, &executable, owner, ro->data, &data_len );
   if( FD_UNLIKELY( res==FD_ACCDB_READ_ONE_NOCACHE_MISS ) ) {
     printf( " miss\n" );
@@ -856,47 +787,24 @@ arb_watch( config_t * config ) {
         fd_arbnotify_t const * rec = fd_chunk_to_laddr_const( ring->chunk0, chunk );
 
         /* 记录带着生产者写下的 fork generation。当前 fork 池里该槽位的
-           generation 与之不符时，fork 已被回收重用，记录指向的是另一个
-           分支，必须丢弃而不是拿它去读账户。 */
-        uint gen_now = fd_accdb_fork_gen( ro.accdb, (fd_accdb_fork_id_t){ .val = rec->accdb_fork_id } );
-        if( FD_UNLIKELY( !gen_now || gen_now!=rec->accdb_generation ) ) { unverified++; continue; }
+           generation 与之不符时，fork 已被回收重用，记录指向的是另一个分支，
+           必须丢弃而不是拿它去读账户。 */
+        uint gen_now = fd_accdb_fork_gen( ro.accdb, (fd_accdb_fork_id_t){ .val = rec->fork_id } );
+        if( FD_UNLIKELY( !gen_now || gen_now!=rec->generation ) ) { unverified++; continue; }
 
-        /* 三张表的条数都来自共享内存：按记录容量截断，避免读到其它版本写下的
-           越界条数。实例的索引段再按 idx_cnt 截断一次。 */
-        ulong key_cnt = fd_ulong_min( (ulong)rec->key_cnt, (ulong)FD_ARBNOTIFY_KEY_MAX );
-        ulong idx_cnt = fd_ulong_min( (ulong)rec->idx_cnt, (ulong)FD_ARBNOTIFY_IDX_MAX );
+        /* hit_cnt 来自共享内存：按记录容量截断，不把它当成可信值。hit_cnt==8
+           表示这条记录可能被截断（没有单独的标志位）。 */
         ulong hit_cnt = fd_ulong_min( (ulong)rec->hit_cnt, (ulong)FD_ARBNOTIFY_HIT_MAX );
 
-        /* 一条记录就是一笔交易的完整结果：先打一行头部（命中的位掩码、
-           命中的 (程序, 指令前缀) 规则与规则条数），再逐个打印账户。
+        printf( "slot=%lu generation=%u fork=%u hits=%lu%s\n",
+                rec->slot, (uint)rec->generation, (uint)rec->fork_id, hit_cnt,
+                hit_cnt==FD_ARBNOTIFY_HIT_MAX ? " (maybe truncated)" : "" );
 
-           规则为空说明这笔交易是靠热账户表命中的，没有程序与前缀；前缀打
-           成十六进制，`any` 表示该程序没配前缀（任何指令都算命中）。 */
-        ulong rule_cnt = fd_ulong_min( (ulong)rec->rule_cnt, (ulong)FD_ARBNOTIFY_RULE_MAX );
-        printf( "slot=%lu order=%lu bank=%lu fork=%u bits=0x%x keys=%lu hits=%lu rules=",
-                rec->slot, rec->order_key, rec->bank_seq,
-                (uint)rec->accdb_fork_id, (uint)rec->matched, key_cnt, hit_cnt );
-        if( FD_UNLIKELY( !rule_cnt ) ) printf( "none" );
-        for( ulong r=0UL; r<rule_cnt; r++ ) {
-          fd_arbfilter_rule_t const * rule = &rec->rules[ r ];
-          FD_BASE58_ENCODE_32_BYTES( rule->program, prog_b58 );
-          printf( "%s%s:", r ? "," : "", prog_b58 );
-          if( FD_UNLIKELY( !rule->pfx_len ) ) { printf( "any" ); continue; }
-          for( ulong b=0UL; b<(ulong)rule->pfx_len; b++ ) printf( "%02x", (uint)rule->pfx[ b ] );
-        }
-        if( FD_UNLIKELY( rec->flags & FD_ARBNOTIFY_FLAG_TRUNCATED ) ) printf( " truncated" );
-        printf( "\n" );
-
-        /* 逐条实例打印：每次命中指令一组账户，共享账户在同一个账户表里只出现
-           一次。索引段越界时按有效区截断——记录可能来自别的构建。 */
+        /* 逐条三元组打印：一条命中就是 (池, mint0, mint1)，同一条指令调两次就是
+           两条内容相同的三元组（发布侧不去重）。 */
         for( ulong h=0UL; h<hit_cnt; h++ ) {
-          fd_arbfilter_hit_t const * hit = &rec->hits[ h ];
-          ulong off = fd_ulong_min( (ulong)hit->idx_off, idx_cnt );
-          ulong len = fd_ulong_min( (ulong)hit->idx_len, idx_cnt-off );
-          char  rule_txt[ 16UL ];
-          arb_watch_rule_txt( rule_txt, (ulong)hit->rule_idx );
-          printf( "  hit=%lu rule=%s accounts=%lu\n", h, rule_txt, len );
-          for( ulong a=0UL; a<len; a++ ) arb_watch_print( &ro, rec, hit, off, h, a );
+          printf( "  hit=%lu\n", h );
+          for( ulong a=0UL; a<3UL; a++ ) arb_watch_print( &ro, rec, h, a );
         }
         records++;
         got = 1;
@@ -947,32 +855,30 @@ arb_cmd_args( int *    pargc,
   args->arb.cmd      = NULL;
   args->arb.pubkey   = NULL;
   args->arb.prog_cnt = 0UL;
-  args->arb.acct_cnt = 0UL;
 
   arb_watch_limit     = 0UL;
   arb_watch_keys_only = 0;
 
   /* 位置参数按出现顺序取：先是子命令，`account` 再带一个 base58 地址。
-     --prog 与 --acct 可重复，因此不能用 fd_env_strip_cmdline_* 剥离
-     （它只保留最后一个值），这里自己扫一遍并压实 argv，剩下的未知参数
-     留给 fd_main 报错。`--prog` 的 `base58:<hex-prefix>[:<idx,...>]` 与
-     `--acct` 的 `base58` 只记指针，解码与校验由命令自己做。
-     --limit 与 --keys-only 只属于 `watch`，同样在这里剥离。 */
+     --prog 可重复，因此不能用 fd_env_strip_cmdline_* 剥离（它只保留最后
+     一个值），这里自己扫一遍并压实 argv，剩下的未知参数留给 fd_main 报错。
+     `--prog` 的 `base58:<hex-prefix>:<pool>,<mint0>,<mint1>` 只记指针，解码
+     与校验由命令自己做。--limit 与 --keys-only 只属于 `watch`，同样在这里
+     剥离。 */
   int new_argc = 0;
   for( int i=0; i<*pargc; i++ ) {
     char const * arg = (*pargv)[ i ];
 
-    if( !strcmp( arg, "--prog" ) || !strcmp( arg, "--acct" ) ) {
-      int is_prog = !strcmp( arg, "--prog" );
-      if( FD_UNLIKELY( i+1>=*pargc ) ) FD_LOG_ERR(( "%s requires a base58 public key argument", arg ));
+    if( !strcmp( arg, "--prog" ) ) {
+      if( FD_UNLIKELY( i+1>=*pargc ) )
+        FD_LOG_ERR(( "--prog requires <address>:<hex-prefix>:<pool>,<mint0>,<mint1>" ));
 
       char const * val = (*pargv)[ ++i ];
-      ulong        cnt = is_prog ? args->arb.prog_cnt : args->arb.acct_cnt;
-      ulong        max = is_prog ? FD_ACTION_ARB_PROG_MAX : FD_ACTION_ARB_ACCT_MAX;
-      if( FD_UNLIKELY( cnt>=max ) ) FD_LOG_ERR(( "%s accepts at most %lu keys", arg, max ));
-
-      if( is_prog ) { args->arb.prog[ cnt ] = val; args->arb.prog_cnt = cnt+1UL; }
-      else          { args->arb.acct[ cnt ] = val; args->arb.acct_cnt = cnt+1UL; }
+      ulong        cnt = args->arb.prog_cnt;
+      if( FD_UNLIKELY( cnt>=FD_ACTION_ARB_RULE_MAX ) )
+        FD_LOG_ERR(( "--prog accepts at most %lu rules", FD_ACTION_ARB_RULE_MAX ));
+      args->arb.prog[ cnt ] = val;
+      args->arb.prog_cnt    = cnt+1UL;
       continue;
     }
 
@@ -1003,16 +909,16 @@ arb_cmd_args( int *    pargc,
 static void
 arb_args_help( fd_action_help_t * help ) {
   fd_action_help_arg( help, "filter-dump", NULL, "Print the filter configuration and the exec tile counters" );
-  fd_action_help_arg( help, "filter-set",  NULL, "Replace the program table (id + instruction prefixes) and/or the hot account table" );
+  fd_action_help_arg( help, "filter-set",  NULL, "Replace the whole rule table (program + instruction prefix + the three positions)" );
   fd_action_help_arg( help, "account",     "<address>", "Read one account out of the running validator's accdb" );
   fd_action_help_arg( help, "blockhash",   NULL, "Read the root bank's recent blockhash and the accdb fork it belongs to" );
-  fd_action_help_arg( help, "watch",       NULL, "Consume the arbitrage hit rings and read every published account" );
+  fd_action_help_arg( help, "watch",       NULL, "Consume the arbitrage hit rings and print every (pool, mint0, mint1) triplet" );
   fd_action_help_arg( help, "layout",      NULL, "Print the shared memory locations an external consumer needs (wksp file + object offset)" );
-  fd_action_help_arg( help, "--prog", "<address>:<hex-prefix>[:<idx,...>]",
-                     "Program, instruction prefix (1..8 hex bytes) and the instruction-account indexes to publish (repeatable, replaces the whole program table)" );
-  fd_action_help_arg( help, "--acct", "<address>", "Hot account key to add to the filter (repeatable, replaces the whole table)" );
+  fd_action_help_arg( help, "--prog", "<address>:<hex-prefix>:<pool>,<mint0>,<mint1>",
+                     "One rule: program, instruction prefix (1..8 hex bytes) and the pool / mint positions in that "
+                     "instruction's account list (repeatable, replaces the whole table)" );
   fd_action_help_arg( help, "--limit", "<n>", "watch: stop after n records (default: run until killed)" );
-  fd_action_help_arg( help, "--keys-only", NULL, "watch: print the hits without reading any account data" );
+  fd_action_help_arg( help, "--keys-only", NULL, "watch: print the triplets without reading any account data" );
 }
 
 action_t fd_action_arb = {
@@ -1023,48 +929,50 @@ action_t fd_action_arb = {
   .perm           = NULL,
   .description    = "Configure and inspect the arbitrage pre-filter",
   .detail         = "Attaches to a running validator's shared memory and operates on the arbfilter\n"
-                    "object, which the exec tiles consult after executing each transaction:\n"
+                    "object, which the exec tile consults after each instruction:\n"
                     "\n"
-                    "  filter-dump                   print the program table (id + instruction prefixes),\n"
-                    "                                the hot accounts and the per-path counters\n"
-                    "  filter-set --prog <a>:<hex>[:<i,j>]  replace the program table. Each --prog is\n"
-                    "             --acct <a>         one rule: a program, an instruction prefix and the\n"
-                    "                                instruction-account indexes to publish; repeat the\n"
-                    "                                same program to attach more rules.\n"
-                    "                                --acct replaces the hot account table (pool accounts)\n"
+                    "  filter-dump                   print the rule table (program + instruction prefix +\n"
+                    "                                the pool / mint positions) and the counters\n"
+                    "  filter-set --prog <a>:<hex>:<p>,<m0>,<m1>\n"
+                    "                                replace the whole rule table. Each --prog is one\n"
+                    "                                rule; repeat the same program to attach more\n"
+                    "                                rules to it.\n"
                     "  account <address>             print lamports, owner, executable and data of\n"
                     "                                one account at the current root fork\n"
                     "  blockhash                     print the root bank's recent blockhash, slot,\n"
                     "                                block height and the accdb fork it belongs to\n"
                     "  watch [--limit <n>] [--keys-only]\n"
                     "                                consume the arb_notify / arb_notify_rp rings and\n"
-                    "                                read every published account out of the accdb\n"
+                    "                                print every published triplet, reading each\n"
+                    "                                account out of the accdb\n"
                     "  layout                        print the wksp file and object offset of the\n"
                     "                                arbfilter, both hit rings, banks, accdb and its\n"
                     "                                epoch fseq, plus the accounts.db path, for an\n"
                     "                                external consumer (crates/fd) to map them\n"
                     "\n"
-                    "A transaction hits when an executed instruction (outer or CPI) calls a watched\n"
-                    "program with a matching instruction prefix. Rule hits publish the accounts the\n"
-                    "rule's bitmap selects (bit i = the i-th account of that instruction, 0..63), so\n"
-                    "a readonly or untouched account stays in the notice if it is configured. When no\n"
-                    "rule matches, the hot account table is consulted and the notice carries every\n"
-                    "account the transaction commits.\n"
+                    "A record is published when at least one executed instruction (outer or CPI)\n"
+                    "calls a watched program with a matching instruction prefix and the transaction\n"
+                    "itself succeeded. Each such instruction contributes one (pool, mint0, mint1)\n"
+                    "triplet; the two mints are unordered and duplicate triplets are not collapsed.\n"
+                    "A record carries at most 8 triplets; hit_cnt == 8 means the rest were dropped.\n"
                     "\n"
                     "An instruction prefix is the leading bytes of the instruction data, written as\n"
-                    "hex (1..8 bytes, an even number of hex digits). The trailing account list is a\n"
-                    "comma separated list of instruction-account indexes; omitting it selects no\n"
-                    "account, which makes the rule statistics-only.\n"
+                    "hex (1..8 bytes, an even number of hex digits). The three positions are indexes\n"
+                    "into that instruction's own account list (0..254, the IDL order), not into the\n"
+                    "transaction's account list: the same pool sits at a different transaction index\n"
+                    "in every transaction. All three are required, so a rule always subscribes to an\n"
+                    "instruction that carries a pool and both mints.\n"
                     "\n"
-                    "Only on-chain third-party programs are traced. Rejected: native builtins\n"
+                    "Only on-chain third-party programs can be configured. Rejected: native builtins\n"
                     "(system, compute budget, vote, stake, loader, zk-elgamal), signature\n"
                     "precompiles, and the official SPL programs (token, token-2022, associated\n"
-                    "token account, memo). Watch the accounts they touch with --acct instead.\n"
+                    "token account, memo).\n"
                     "\n"
-                    "filter-set takes effect immediately; exec tiles keep matching while the tables\n"
-                    "are replaced.  filter-dump, account and blockhash read only.  watch is a\n"
-                    "consumer of the hit rings: they have no in-validator consumer, so a slow\n"
-                    "reader skips stale records instead of blocking the exec tiles.",
+                    "filter-set takes effect immediately; the exec tile keeps matching while the table\n"
+                    "is replaced (an instruction that lands inside a replacement is not marked).\n"
+                    "filter-dump, account and blockhash read only.  watch is a consumer of the hit\n"
+                    "rings: they have no in-validator consumer, so a slow reader skips stale records\n"
+                    "instead of blocking the exec tile.",
   .usage          = "arb <filter-dump|filter-set|account|blockhash|watch|layout> [OPTIONS]",
   .args_help      = arb_args_help,
 };

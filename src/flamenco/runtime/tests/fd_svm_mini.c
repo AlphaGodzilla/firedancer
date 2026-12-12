@@ -257,6 +257,10 @@ fd_svm_mini_create( fd_wksp_t *                  wksp,
   fd_memset( &runtime->metrics, 0, sizeof(runtime->metrics) );
   fd_memset( &runtime->fuzz,    0, sizeof(runtime->fuzz)    );
 
+  /* 本路径不做套利命中判定（测试与模拟不注入过滤器）。显式置 NULL 而不是依赖
+     分配块恰好被清零：wksp 复用时会带着上一个使用者的内容。 */
+  runtime->arbfilter = NULL;
+
   mini->runtime_stack = fd_runtime_stack_join( fd_runtime_stack_new( rstack_mem,
       limits->max_vote_accounts, limits->max_vote_accounts, limits->max_stake_accounts, 42UL ) );
   FD_TEST( mini->runtime_stack );

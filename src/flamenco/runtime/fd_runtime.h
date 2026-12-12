@@ -13,6 +13,7 @@
 #include "../accdb/fd_accdb.h"
 #include "../alpenglow/fd_alpenglow.h"
 #include "../../disco/pack/fd_microblock.h"
+#include "../../discof/arb/fd_arbnotify.h" /* 命中缓冲的三元组类型与 8 条上限 */
 
 /* The general structure for executing transactions in Firedancer can
    be thought of as a state machine where transaction execution is a
@@ -89,7 +90,7 @@ struct fd_runtime {
     /* The memory for all of the instructions in the transaction
        (including CPI instructions) are preallocated.  However, the
        order in which the instructions are executed does not match the
-       order in which they are allocated.  The instr_trace will instead
+       order in which they are allocated.  The trace array will instead
        be used to track the order in which the instructions are
        executed. We add a +1 to allow any instructions past the max
        instr trace limit to be safely allocated, so that we can fail
@@ -230,6 +231,14 @@ struct fd_runtime {
     int enabled;
     int reclaim_accounts;
   } fuzz;
+
+  /* arbfilter：套利命中判定的配置表（共享内存对象，见 discof/arb/fd_arbfilter.h）。
+     由 exec tile 在 fd_arbfilter_join 之后注入；回放工具、指令 harness、fuzz 等
+     不判定的构造路径必须显式置 NULL——NULL 时整段判定跳过。
+
+     这个指针只读、只在指令执行成功后的那一次探测里用；执行器不持有表本身的任何
+     字段，也不写它的计数器（计数器归 exec tile 在交易结束时折算）。 */
+  fd_arbfilter_shmem_t const * arbfilter;
 };
 typedef struct fd_runtime fd_runtime_t;
 
@@ -250,9 +259,10 @@ struct fd_txn_in {
 };
 typedef struct fd_txn_in fd_txn_in_t;
 
-/* fd_txn_out 携带本次交易执行过的指令摘要（见 ballet/txn/fd_txn.h 的
-   fd_txn_instr_trace_t），由 fd_txn_instr_trace 在 fd_execute_instr 里写入，
-   arbfilter 只用它做 program + 指令前缀判定。 */
+/* fd_txn_out 携带本次交易的执行结果，以及 arbfilter 在本笔交易里累积的命中。
+   命中由 fd_execute_instr 在每条指令执行成功后写入（见本文件末尾的
+   fd_executor_arb_hit），交易结束后由 exec tile 补上 slot / fork 坐标 / 签名并
+   发布到通知环。 */
 struct fd_txn_out {
   struct {
     int  is_committable;
@@ -352,79 +362,70 @@ struct fd_txn_out {
        accounts database, so the accdb returns data=NULL for it. */
     uchar sysvar_instructions_data[ FD_SYSVAR_INSTRUCTIONS_FOOTPRINT ] __attribute__((aligned(FD_ACCOUNT_REC_ALIGN)));
   } accounts;
-  /* 本次交易执行过的指令摘要（顶层 + CPI），由 fd_txn_instr_trace 在
-     fd_execute_instr 里写入。arbfilter 只用它做 program + 指令前缀判定，
-     不参与执行本身；交易开始前由 fd_runtime_new_txn_out 复位。 */
+  /* arbfilter 在本笔交易里累积的命中。三条计数与命中数组由 fd_execute_instr 在
+     每条指令执行成功后写入，交易开始前由 fd_runtime_new_txn_out 复位。
+
+     hits[] 按 hit_cnt 截断使用，不必整段清零：上一笔留下的尾部字节不会越过
+     hit_cnt 被读到。 */
   struct {
-    uchar cnt;                                          /* entry[] 中的有效条数 */
-    uchar overflow;                                     /* 1 表示超出容量、后续指令被丢弃 */
-    fd_txn_instr_trace_t entry[ FD_TXN_INSTR_TRACE_MAX ];
-  } instr_trace;
+    uchar              hit_cnt;        /* hits[] 中的有效条数 */
+    uchar              hits_truncated; /* 1 表示满 8 条后又有指令命中 */
+    uchar              hits_oor;       /* 位号越界被跳过的实例数，饱和停在 255 */
+    uchar              _pad;
+    fd_arbnotify_hit_t hits[ FD_ARBNOTIFY_HIT_MAX ];
+  } arb;
 };
 typedef struct fd_txn_out fd_txn_out_t;
 
-/* fd_txn_instr_trace 记录一条正在执行的指令（顶层或 CPI）。调用点在
-   fd_execute_instr 里、原生程序解析之后，且只对「被 BPF loader 拥有的程序、
-   非 precompile、且不是官方公共程序（token/token-2022/ATA/memo）」的指令
-   调用——那几类的判别符没有套利语义（见 ballet/txn/fd_txn.h 与
-   flamenco/runtime/fd_public_programs.h）。
+/* fd_executor_arb_hit 判定一条**执行成功**的指令是否命中 arbfilter，命中就把
+   (池, mint0, mint1) 三个地址累积进 txn_out->arb。调用点在 fd_execute_instr 的
+   成功出口（fd_execute_instr_end 返回 FD_EXECUTOR_INSTR_SUCCESS 之后），顶层指
+   令与 CPI 内嵌指令同权。
 
-   记录内容是：
+   为什么落在这里：CPI 内嵌指令的程序与数据不在交易字节里（由调用方程序在运行
+   期拼出），只有执行器看得到。判定取的是这条指令的**最终**结果——栈操作会把成
+   功改判成 UNBALANCED_INSTR 之类的失败，因此调用点必须在 fd_execute_instr_end
+   之后，不能更早。
 
-     - program 在交易账户表里的下标；
-     - 指令数据的前 FD_TXN_INSTR_TRACE_DATA_MAX 个字节（与前缀匹配用）；
-     - 这条指令的每个账户在交易账户表里的下标，按指令内的顺序排列
-       （arbfilter 的位图按「指令的第 i 个账户」选账户，因此必须留下映射）。
+   位号是该指令账户表里的位置，不是交易账户表下标：先经 instr->accounts[] 换成
+   交易账户表下标，再换成地址。任一步越界说明配置与主网指令布局不一致，这条实
+   例整条跳过（不写半条三元组）并让 hits_oor 增长。
 
-   同一条指令被执行两次（program、数据前缀、账户列表都相同）只留一份：判定是
-   纯匹配，重复条目不带来信息，去重让真实交易（多跳路由会反复调同一个程序）远
-   不会触到容量上限。超出容量时置 overflow，调用方不能再依赖「记录完整」。
-
-   这是执行热路径上的写：每条指令一次线性比较（最多 FD_TXN_INSTR_TRACE_MAX 条）
-   加一次不超过 76 字节的写入，全部落在 txn_out 的现有缓存行里；不做系统调用、
-   不分配内存。 */
+   过滤表为空（runtime->arbfilter 为 NULL：回放工具、指令 harness、fuzz 等不判定
+   的构造）时整段跳过；探测只读共享内存，不做系统调用、不分配内存、不打日志。 */
 
 FD_FN_UNUSED static inline void
-fd_txn_instr_trace( fd_txn_out_t *          txn_out,
-                    fd_instr_info_t const * instr ) {
-  uchar len      = (uchar)fd_ushort_min( instr->data_sz,  (ushort)FD_TXN_INSTR_TRACE_DATA_MAX );
-  uchar acct_cnt = (uchar)fd_ushort_min( instr->acct_cnt, (ushort)FD_TXN_INSTR_TRACE_ACCT_MAX );
+fd_executor_arb_hit( fd_runtime_t const *    runtime,
+                     fd_txn_out_t *          txn_out,
+                     fd_instr_info_t const * instr ) {
+  fd_arbfilter_shmem_t const * filter = runtime->arbfilter;
+  if( FD_LIKELY( !filter ) ) return;
 
-  ulong cnt = (ulong)txn_out->instr_trace.cnt;
-  for( ulong i=0UL; i<cnt; i++ ) {
-    fd_txn_instr_trace_t const * ent = &txn_out->instr_trace.entry[ i ];
-    /* 已有条目与这条指令大多在第一个字段（program_id）上就分叉，所以「不相等、
-       跳到下一条」是循环里的常见路径。 */
-    if( FD_LIKELY( ent->program_id!=instr->program_id ||
-                   ent->data_len!=len             ||
-                   ent->acct_cnt!=acct_cnt        ||
-                   fd_memeq( ent->data, instr->data, (ulong)len )!=1 ) ) continue;
+  fd_arbfilter_pfx_t rule;
+  uchar const * program_id = txn_out->accounts.keys[ instr->program_id ].uc;
+  /* 程序表里只有几个三方 DEX 程序，绝大多数指令在这一次探测上就结束。 */
+  if( FD_LIKELY( !arbfilter_match( filter, program_id, instr->data, (ulong)instr->data_sz, &rule ) ) ) return;
 
-    /* 账户映射逐项比较：记录的 ent->acct 是 1 字节下标，instr 那边是 ushort，
-       步长不同，不能按字节比。 */
-    int same = 1;
-    for( ulong j=0UL; j<(ulong)acct_cnt; j++ ) {
-      if( FD_LIKELY( ent->acct[ j ]!=(uchar)instr->accounts[ j ].index_in_transaction ) ) { same = 0; break; }
+  uchar const * pos[ 3UL ] = { &rule.pool_idx, &rule.mint0_idx, &rule.mint1_idx };
+  uchar const * key[ 3UL ];
+  ulong         acct_cnt = (ulong)instr->acct_cnt;
+  for( ulong i=0UL; i<3UL; i++ ) {
+    ulong at = (ulong)*pos[ i ];
+    if( FD_UNLIKELY( at>=acct_cnt ) ) {
+      if( txn_out->arb.hits_oor<255U ) txn_out->arb.hits_oor++;
+      return;
     }
-    /* 真正逐字节重复的调用少见（大量重复的是循环调用同一条指令的老套路），
-       因此「命中一条既有条目」不标成常见路径。 */
-    if( FD_UNLIKELY( same ) ) return;
+    ulong tx_idx = (ulong)instr->accounts[ at ].index_in_transaction;
+    if( FD_UNLIKELY( tx_idx>=(ulong)txn_out->accounts.cnt ) ) {
+      if( txn_out->arb.hits_oor<255U ) txn_out->arb.hits_oor++;
+      return;
+    }
+    key[ i ] = txn_out->accounts.keys[ tx_idx ].uc;
   }
 
-  if( FD_UNLIKELY( cnt>=(ulong)FD_TXN_INSTR_TRACE_MAX ) ) {
-    txn_out->instr_trace.overflow = 1U;
-    return;
-  }
-
-  fd_txn_instr_trace_t * ent = &txn_out->instr_trace.entry[ cnt ];
-  ent->program_id = instr->program_id;
-  ent->data_len   = len;
-  ent->acct_cnt   = acct_cnt;
-  fd_memset( ent->data, 0, FD_TXN_INSTR_TRACE_DATA_MAX ); /* 尾部补 0，记录内容确定 */
-  fd_memcpy( ent->data, instr->data, (ulong)len );
-  for( ulong j=0UL; j<(ulong)acct_cnt; j++ )
-    ent->acct[ j ] = (uchar)instr->accounts[ j ].index_in_transaction;
-  txn_out->instr_trace.cnt = (uchar)( cnt+1UL );
+  if( FD_UNLIKELY( !fd_arbnotify_add_hit( txn_out->arb.hits, &txn_out->arb.hit_cnt,
+                                          key[ 0 ], key[ 1 ], key[ 2 ] ) ) )
+    txn_out->arb.hits_truncated = 1U;
 }
 
 /* fd_runtime_block_execute_prepare kicks off the execution of a block.

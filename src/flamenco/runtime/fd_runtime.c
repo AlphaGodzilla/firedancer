@@ -1463,10 +1463,12 @@ fd_runtime_new_txn_out( fd_txn_in_t const * txn_in,
   txn_out->err.exec_err_idx   = UINT_MAX;
   txn_out->err.custom_err     = 0;
 
-  /* 指令摘要按交易复位：arbfilter 只关心这一笔交易执行过的指令，
-     fd_txn_instr_trace 在 fd_execute_instr 里往它追加。 */
-  txn_out->instr_trace.cnt      = 0U;
-  txn_out->instr_trace.overflow = 0U;
+  /* arbfilter 的命中缓冲按交易复位：txn_out 跨交易复用，漏掉这一步会把上一笔
+     交易的命中带进这一笔的记录。hits[] 本身按 hit_cnt 截断使用，不必整段清
+     零。 */
+  txn_out->arb.hit_cnt        = 0U;
+  txn_out->arb.hits_truncated = 0U;
+  txn_out->arb.hits_oor       = 0U;
 }
 
 void

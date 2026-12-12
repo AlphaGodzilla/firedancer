@@ -2,14 +2,16 @@
 #define HEADER_fd_src_app_shared_fd_action_h
 
 #include "../platform/fd_cap_chk.h"
+/* FD_ACTION_ARB_RULE_MAX 是 `arb filter-set` 一次能提交的规则条数上限（一条
+   规则 = 一个程序 + 一段指令前缀 + 三个位号，见 discof/arb/fd_arbfilter.h 的
+   fd_arbfilter_pfx_t），等于 arbfilter 规则区的容量。本头文件属于 fdctl_shared
+   层，不能依赖 discof，因此上限在这里定义；arb.c 用 FD_STATIC_ASSERT 把它与
+   arbfilter 的容量对齐。
 
-/* FD_ACTION_ARB_{PROG,ACCT}_MAX 是 `arb filter-set` 一次能提交的程序 id
-   与热账户上限，等于 arbfilter 对象的可配置条目上限（不是表的槽数）。
-   本头文件属于 fdctl_shared 层，不能依赖 discof，因此上限在这里定义；
-   arb.c 用 FD_STATIC_ASSERT 把它们与 arbfilter 对象的上限对齐。 */
+   程序表的条目上限（64 个程序）由同一个对象给出：规则按程序归并，因此提交的
+   规则条数可以远多于程序个数。热账户表已经删除。 */
 
-#define FD_ACTION_ARB_PROG_MAX (64UL)
-#define FD_ACTION_ARB_ACCT_MAX (1024UL)
+#define FD_ACTION_ARB_RULE_MAX (4096UL)
 
 /* FD_APP_NAME and FD_BINARY_NAME identify the control binary at run time
    (e.g. "Firedancer"/"firedancer").  They are defined once per binary
@@ -226,17 +228,15 @@ union fdctl_args {
   } wait;
 
   /* cmd 是位置参数给出的子命令（filter-dump / filter-set / account），
-     NULL 表示没给。pubkey 是 `account` 的那个 base58 参数。prog 与 acct
-     是 `filter-set` 给出的 base58 参数，按出现顺序记下指针，由命令自己
-     解码，cnt 是各自的个数。 */
+     NULL 表示没给。pubkey 是 `account` 的那个 base58 参数。prog 是
+     `filter-set` 给出的规则参数（`<base58>:<hex>:<pool>,<mint0>,<mint1>`），
+     按出现顺序记下指针，由命令自己解码，prog_cnt 是条数。 */
 
   struct {
     char const * cmd;
     char const * pubkey;
-    char const * prog[ FD_ACTION_ARB_PROG_MAX ];
+    char const * prog[ FD_ACTION_ARB_RULE_MAX ];
     ulong        prog_cnt;
-    char const * acct[ FD_ACTION_ARB_ACCT_MAX ];
-    ulong        acct_cnt;
   } arb;
 };
 

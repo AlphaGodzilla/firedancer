@@ -337,6 +337,7 @@ test_prepare_and_execute_resets_txn_cost( void ) {
   bank.f.slot = 1UL;
   fd_features_enable_all( &bank.f.features );
   bank.f.features.enable_tx_v1 = FD_FEATURE_DISABLED;
+  runtime.arbfilter = NULL; /* 本测试不做套利命中判定，显式置 NULL */
 
   fd_memset( &txnp, 0, sizeof(txnp) );
   fd_txn_t * txn = TXN( &txnp );

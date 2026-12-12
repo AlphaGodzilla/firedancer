@@ -153,6 +153,7 @@ main( int     argc,
 
   fd_log_collector_t log[1];
   runtime->log.log_collector = log;
+  runtime->arbfilter = NULL; /* 本测试不做套利命中判定，显式置 NULL */
 
   test_log_messages_bytes_limit( runtime );
   test_log_messages_single_log_limit( runtime );

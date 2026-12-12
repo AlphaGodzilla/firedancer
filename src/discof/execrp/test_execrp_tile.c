@@ -485,6 +485,13 @@ test_stem( fd_execrp_tile_t * ctx,
   mcaches[ ctx->execrp_replay_out->idx ] = execrp_replay->mcache;
   depths [ ctx->execrp_replay_out->idx ] = execrp_replay->depth;
   seqs   [ ctx->execrp_replay_out->idx ] = fd_mcache_seq_query( fd_mcache_seq_laddr_const( mcaches[ ctx->execrp_replay_out->idx ] ) );
+
+  /* 命中通知环也要接进 stem：交易命中过滤器时 tile 会往这条环发布一条记录，
+     没接上就是一写就崩。空过滤器（默认）下这条路径不会走到。 */
+  fd_topo_link_t const * arb_notify = test_topo_link( FD_ARBNOTIFY_LINK_RP );
+  mcaches[ ctx->arb_notify->idx ] = arb_notify->mcache;
+  depths [ ctx->arb_notify->idx ] = arb_notify->depth;
+  seqs   [ ctx->arb_notify->idx ] = fd_mcache_seq_query( fd_mcache_seq_laddr_const( arb_notify->mcache ) );
   min_cr_avail = ULONG_MAX;
 
   *stem = (fd_stem_context_t) {
@@ -1211,6 +1218,226 @@ FD_UNIT_TEST( execrp_want_alts_two_tables ) {
   fd_pubkey_t const * alt_writable = env->execrp->result->alt_writable;
   FD_TEST( fd_pubkey_eq( &alt_writable[ 0 ], &addrs[ 0 ][ 0 ] ) );
   FD_TEST( fd_pubkey_eq( &alt_writable[ 1 ], &addrs[ 1 ][ 1 ] ) );
+
+  test_env_destroy( env );
+}
+
+/* ---------------------------------------------------------------- */
+/* arbfilter：命中 → 三元组 → 通知记录 / 四个计数器                   */
+/* ---------------------------------------------------------------- */
+
+/* test_arb_published 返回命中通知环已发布的记录条数：tile 自己的发布计数器。
+   不用 mcache 的全局序号——那个序号由 stem 的主循环提交，本测试的假 stem 只
+   走 fd_stem_publish，不会推进它。 */
+
+static ulong
+test_arb_published( test_env_t * env ) {
+  return env->execrp->arb_notify_seq;
+}
+
+/* test_arb_record 取最近一条命中记录，顺带核对元数据里的尺寸与 chunk 落在本
+   链路的数据区之内。
+
+   读的是环的第 0 行：本测试的假 stem（test_stem）每次调用都把每条出链的序号
+   从 mcache 的全局序号重新起算，而全局序号只有真 stem 的主循环才会推进，因此
+   每次发布都落在第 0 行。「有没有新记录」由 arb_notify_seq 判断，不看环号。 */
+
+static fd_arbnotify_t const *
+test_arb_record( test_env_t * env ) {
+  fd_topo_link_t const * link = test_topo_link( FD_ARBNOTIFY_LINK_RP );
+  fd_frag_meta_t const * meta = link->mcache;
+  FD_TEST( meta->sz==sizeof(fd_arbnotify_t) );
+  FD_TEST( meta->chunk>=env->execrp->arb_notify->chunk0 );
+  FD_TEST( meta->chunk<=env->execrp->arb_notify->wmark );
+  return fd_chunk_to_laddr_const( env->execrp->arb_notify->mem, meta->chunk );
+}
+
+/* test_arb_install 装一条规则：程序 = system program、前缀 = system transfer
+   的 4 字节判别符、位号 (0,1,mint1)。
+
+   原生程序也能装进过滤器——判定只看程序 id 与前缀字节，不看程序账户的
+   owner；配置工具（`fdctl arb filter-set`）拒绝原生程序是配置侧的策略，这里
+   正好借 system transfer 造出「真实执行成功 + 账户映射确定」的命中。 */
+
+static void
+test_arb_install( test_env_t * env,
+                  uchar        mint1_idx ) {
+  fd_arbfilter_prog_ent_t ent[ 1UL ];
+  fd_memset( ent, 0, sizeof(ent) );
+  fd_memcpy( ent[ 0 ].key, fd_solana_system_program_id.uc, 32UL );
+  ent[ 0 ].pfx_cnt         = 1U;
+  ent[ 0 ].pfx_len   [ 0 ] = 4U;
+  FD_STORE( uint, ent[ 0 ].pfx_data[ 0 ], (uint)FD_SYSTEM_PROGRAM_INSTR_TRANSFER );
+  ent[ 0 ].pool_idx  [ 0 ] = 0U; /* 指令账户 [from, to]：pool = from */
+  ent[ 0 ].mint0_idx [ 0 ] = 1U; /* mint0 = to */
+  ent[ 0 ].mint1_idx [ 0 ] = mint1_idx;
+  FD_TEST( !fd_arbfilter_prog_set( env->execrp->arbfilter, 1UL, ent ) );
+}
+
+/* test_build_transfers 组一笔含 cnt 条 system transfer 的交易，第 i 条把
+   lamports[i] 转给 to[i]。 */
+
+static void
+test_build_transfers( fd_txn_p_t *        out,
+                      fd_bank_t *         bank,
+                      fd_pubkey_t         from,
+                      fd_pubkey_t const * to,
+                      ulong const *       lamports,
+                      ulong               cnt ) {
+  fd_hash_t const * recent_blockhash = fd_blockhashes_peek_last_hash( &bank->f.block_hash_queue );
+  FD_TEST( recent_blockhash );
+
+  fd_txn_builder_t builder[1];
+  FD_TEST( fd_txn_builder_new( builder, 1UL ) );
+  FD_TEST( fd_txn_builder_fee_payer_set( builder, &from ) );
+  fd_txn_builder_blockhash_set( builder, recent_blockhash );
+  for( ulong i=0UL; i<cnt; i++ ) {
+    fd_system_program_instruction_t instr = {
+      .discriminant   = FD_SYSTEM_PROGRAM_INSTR_TRANSFER,
+      .inner.transfer = lamports[ i ]
+    };
+    uchar instr_data[ 16 ];
+    ulong instr_data_sz = 0UL;
+    FD_TEST( !fd_system_program_instruction_encode( &instr, instr_data, sizeof(instr_data), &instr_data_sz ) );
+    FD_TEST( fd_txn_builder_instr_open( builder, &fd_solana_system_program_id, instr_data, instr_data_sz ) );
+    FD_TEST( fd_txn_builder_instr_account_push( builder, &from, FD_TXN_ACCT_CAT_WRITABLE | FD_TXN_ACCT_CAT_SIGNER ) );
+    FD_TEST( fd_txn_builder_instr_account_push( builder, &to[ i ], FD_TXN_ACCT_CAT_WRITABLE ) );
+    fd_txn_builder_instr_close( builder );
+  }
+
+  fd_memset( out, 0, sizeof(fd_txn_p_t) );
+  FD_TEST( fd_txn_build_p( builder, out ) );
+  out->pack_cu.non_execution_cus                 = 1000U;
+  out->pack_cu.requested_exec_plus_acct_data_cus = 300000U;
+  fd_txn_builder_delete( builder );
+}
+
+/* execrp_arb_hits 覆盖过滤器的整条发布路径：判定（fd_executor_arb_hit 在指令
+   执行成功后累积三元组）→ 交易结束时的四计数器折算 → 记录的定长落位。
+
+   借 system transfer 造命中：它的指令账户固定是 [from, to]，判别符固定是 4 个
+   字节，因此三元组与位号映射都是确定的，不需要 BPF 程序。 */
+
+FD_UNIT_TEST( execrp_arb_hits ) {
+  test_env_t *          env    = test_env_create();
+  fd_bank_t *           bank   = fd_svm_mini_bank( env->mini, env->bank_idx );
+  fd_arbfilter_shmem_t * filter = env->execrp->arbfilter;
+  FD_TEST( filter );
+
+  fd_pubkey_t fee_payer = { .ul = { 0x6161UL } };
+  fd_pubkey_t to[ 9UL ];
+  for( ulong i=0UL; i<9UL; i++ ) { fd_memset( &to[ i ], 0, sizeof(fd_pubkey_t) ); to[ i ].ul[ 0 ] = 0x6200UL+i; }
+
+  ulong const fee = 5000UL;
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = fee;
+
+  test_fund_account( env, &fee_payer, 1000000000UL );
+  for( ulong i=0UL; i<9UL; i++ ) test_fund_account( env, &to[ i ], 1UL );
+
+  /* 每次转账 1e6 lamports：受款的 0 字节账户要满足免租余额（约 890 880），
+     转得太少会以「租金不足」整笔失败，而不是命中路径的问题。
+
+     第一笔的金额每轮 +1：签名由消息内容决定，内容完全相同的两笔交易签名也相
+     同，会被当成重复交易拒掉。 */
+  fd_txn_p_t txn[1];
+  ulong      lamports[ 9UL ];
+  for( ulong i=0UL; i<9UL; i++ ) lamports[ i ] = 1000000UL;
+  ulong      lamports_next = 1000000UL;
+
+  /* (1) 空表：交易照常提交，但没有任何命中、不发布记录、计数器不动。 */
+  lamports[ 0 ] = lamports_next++;
+  test_build_transfers( txn, bank, fee_payer, to, lamports, 1UL );
+  test_execrp_run( env, txn, 31UL );
+  FD_TEST( env->execrp->txn_out.err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( env->execrp->txn_out.arb.hit_cnt==0U );
+  FD_TEST( test_arb_published( env )==0UL );
+  FD_TEST( filter->stat_prog==0UL );
+
+  /* (2) 装上规则后同一形状的交易命中一条三元组 (from, to, to)，并发布记录。
+         记录的 slot / fork 坐标 / 签名都来自这笔交易。 */
+  test_arb_install( env, 1U );
+  lamports[ 0 ] = lamports_next++;
+  test_build_transfers( txn, bank, fee_payer, to, lamports, 1UL );
+  test_execrp_run( env, txn, 32UL );
+  FD_TEST( env->execrp->txn_out.err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( env->execrp->txn_out.arb.hit_cnt==1U );
+  FD_TEST( test_arb_published( env )==1UL );
+  {
+    fd_arbnotify_t const * rec = test_arb_record( env );
+    FD_TEST( rec->slot     ==bank->f.slot );
+    FD_TEST( rec->fork_id  ==bank->accdb_fork_id.val );
+    FD_TEST( rec->generation==fd_accdb_fork_gen( env->execrp->accdb, bank->accdb_fork_id ) );
+    FD_TEST( rec->hit_cnt  ==1U );
+    FD_TEST( fd_memeq( rec->hits[ 0 ].pool,  fee_payer.uc, 32UL ) );
+    FD_TEST( fd_memeq( rec->hits[ 0 ].mint0, to[ 0 ].uc,   32UL ) );
+    FD_TEST( fd_memeq( rec->hits[ 0 ].mint1, to[ 0 ].uc,   32UL ) );
+    FD_TEST( fd_memeq( rec->sig, txn->payload+TXN( txn )->signature_off, 64UL ) );
+  }
+  FD_TEST( filter->stat_prog   ==1UL );
+  FD_TEST( filter->stat_trunc  ==0UL );
+  FD_TEST( filter->stat_hit_oor==0UL );
+  FD_TEST( filter->stat_txnfail==0UL );
+
+  /* (3) 下一笔交易：命中缓冲逐笔复位，记录里仍然只有 1 条三元组。 */
+  lamports[ 0 ] = lamports_next++;
+  test_build_transfers( txn, bank, fee_payer, to, lamports, 1UL );
+  test_execrp_run( env, txn, 33UL );
+  FD_TEST( env->execrp->txn_out.arb.hit_cnt==1U );
+  FD_TEST( test_arb_published( env )==2UL );
+  FD_TEST( test_arb_record( env )->hit_cnt==1U );
+  FD_TEST( filter->stat_prog==2UL );
+
+  /* (4) 有命中但交易失败：第一条转账成功（命中并累积），第二条金额远超余额
+         而失败 → 整笔交易失败，记录丢弃并计 stat_txnfail；失败的指令本身不产生
+         命中，因此累积的仍然只有第一条。 */
+  {
+    fd_pubkey_t two[ 2UL ] = { to[ 0 ], to[ 1 ] };
+    ulong       two_lamports[ 2UL ] = { lamports_next++, 1000000000000UL };
+    test_build_transfers( txn, bank, fee_payer, two, two_lamports, 2UL );
+    test_execrp_run( env, txn, 34UL );
+    FD_TEST( env->execrp->txn_out.err.txn_err!=FD_RUNTIME_EXECUTE_SUCCESS );
+    FD_TEST( env->execrp->txn_out.arb.hit_cnt==1U );
+    FD_TEST( test_arb_published( env )==2UL ); /* 没有新记录 */
+    FD_TEST( filter->stat_prog   ==3UL );
+    FD_TEST( filter->stat_txnfail==1UL );
+  }
+
+  /* (5) 位号越界：规则能匹配上，但 mint1 位号 9 超出这条指令的账户数（2）。
+         实例整条跳过、只让 hits_oor 增长；这笔交易因此没有可发布的三元组，
+         stat_prog 仍按「命中过」计数，记录不发布。 */
+  test_arb_install( env, 9U );
+  lamports[ 0 ] = lamports_next++;
+  test_build_transfers( txn, bank, fee_payer, to, lamports, 1UL );
+  test_execrp_run( env, txn, 35UL );
+  FD_TEST( env->execrp->txn_out.arb.hit_cnt==0U );
+  FD_TEST( env->execrp->txn_out.arb.hits_oor==1U );
+  FD_TEST( test_arb_published( env )==2UL );
+  FD_TEST( filter->stat_prog   ==4UL );
+  FD_TEST( filter->stat_hit_oor==1UL );
+
+  /* (6) 9 条命中撞上 8 条上限：记录带 8 条三元组、hit_cnt==8，stat_trunc 增长。 */
+  test_arb_install( env, 1U );
+  test_build_transfers( txn, bank, fee_payer, to, lamports, 9UL );
+  test_execrp_run( env, txn, 36UL );
+  FD_TEST( env->execrp->txn_out.err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( env->execrp->txn_out.arb.hit_cnt==FD_ARBNOTIFY_HIT_MAX );
+  FD_TEST( env->execrp->txn_out.arb.hits_truncated==1U );
+  FD_TEST( test_arb_published( env )==3UL );
+  {
+    fd_arbnotify_t const * rec = test_arb_record( env );
+    FD_TEST( rec->hit_cnt==FD_ARBNOTIFY_HIT_MAX );
+    for( ulong i=0UL; i<FD_ARBNOTIFY_HIT_MAX; i++ ) {
+      FD_TEST( fd_memeq( rec->hits[ i ].pool,  fee_payer.uc, 32UL ) );
+      FD_TEST( fd_memeq( rec->hits[ i ].mint0, to[ i ].uc,   32UL ) );
+      FD_TEST( fd_memeq( rec->hits[ i ].mint1, to[ i ].uc,   32UL ) );
+    }
+  }
+  FD_TEST( filter->stat_prog   ==5UL );
+  FD_TEST( filter->stat_trunc  ==1UL );
+  FD_TEST( filter->stat_hit_oor==1UL );
+  FD_TEST( filter->stat_txnfail==1UL );
 
   test_env_destroy( env );
 }
