@@ -5,6 +5,8 @@
 #include "../../discof/fd_startup.h"
 #include "../../discof/arb/fd_arbfilter.h"
 #include "../../discof/arb/fd_arbnotify.h"
+#include "../../discof/arb/fd_shdecfilter.h"
+#include "../../discof/arb/fd_txnfail.h"
 #include "../../discof/replay/fd_execrp.h"
 #include "../../flamenco/runtime/fd_bank.h"
 #include "../../flamenco/runtime/fd_txncache.h"
@@ -51,6 +53,9 @@ struct fd_execrp_tile {
   /* 命中通知环：没有消费者，stem 不为它建立流控，发布不会阻塞本 tile。 */
   link_ctx_t            arb_notify[ 1 ];
   ulong                 arb_notify_seq;
+  /* 失败交易通知环：与 arb_notify 同构，没有消费者与流控。 */
+  link_ctx_t            txnfail[ 1 ];
+  ulong                 txnfail_seq;
 
   fd_sha512_t           sha_mem[ FD_TXN_SIG_MAX ];
   fd_sha512_t *         sha_lj[  FD_TXN_SIG_MAX ];
@@ -72,6 +77,7 @@ struct fd_execrp_tile {
   fd_txncache_t * txncache;
   fd_progcache_t  progcache[1];
   fd_arbfilter_shmem_t * arbfilter;
+  fd_shdecfilter_shmem_t * shdecfilter;
 
   ulong txn_idx;
   ulong slot;
@@ -186,6 +192,61 @@ metrics_write( fd_execrp_tile_t * ctx ) {
   FD_ACCDB_METRICS_WRITE( EXECRP, fd_accdb_metrics( ctx->accdb ) );
 }
 
+/* 失败交易筛选。顺序按成本排：先 txn_err，再扫顶层指令命中 shdecfilter，
+   最后查 required program 账户（静态表优先，展开表兜底）。顶层指令过滤放在
+   前面，避免为了查展开后的几百个账户去扫每一笔失败的无关交易。 */
+static void
+maybe_publish_txn_fail( fd_execrp_tile_t *  ctx,
+                        fd_stem_context_t * stem ) {
+  if( FD_LIKELY( !ctx->txn_out.err.txn_err ) ) return;
+
+  fd_txn_p_t const * txn_p = ctx->txn_in.txn;
+  fd_txn_t const *   txn   = TXN( txn_p );
+  if( FD_UNLIKELY( !txn->acct_addr_cnt ) ) return;
+
+  fd_acct_addr_t const * addrs = fd_txn_get_acct_addrs( txn, txn_p->payload );
+
+  int top_hit = 0;
+  for( ulong i=0UL; i<(ulong)txn->instr_cnt; i++ ) {
+    fd_txn_instr_t const * instr = &txn->instr[ i ];
+    ulong program_idx = (ulong)instr->program_id;
+    uchar const * program_id;
+    if( program_idx<(ulong)txn->acct_addr_cnt ) {
+      program_id = addrs[ program_idx ].b;
+    } else if( ctx->txn_out.accounts.cnt && program_idx<ctx->txn_out.accounts.cnt ) {
+      program_id = (uchar const *)&ctx->txn_out.accounts.keys[ program_idx ];
+    } else {
+      continue;
+    }
+    uchar const * data = fd_txn_get_instr_data( instr, txn_p->payload );
+    if( fd_shdecfilter_match( ctx->shdecfilter, program_id, data, (ulong)instr->data_sz ) ) {
+      top_hit = 1;
+      break;
+    }
+  }
+  if( !top_hit ) return;
+
+  int has_required = fd_shdecfilter_has_required( ctx->shdecfilter,
+                                                   (uchar const *)addrs,
+                                                   (ulong)txn->acct_addr_cnt );
+  if( !has_required && ctx->txn_out.accounts.cnt>txn->acct_addr_cnt ) {
+    has_required = fd_shdecfilter_has_required( ctx->shdecfilter,
+                                                 (uchar const *)ctx->txn_out.accounts.keys,
+                                                 ctx->txn_out.accounts.cnt );
+  }
+  if( !has_required ) return;
+
+  fd_txnfail_t * rec = fd_chunk_to_laddr( ctx->txnfail->mem, ctx->txnfail->chunk );
+  fd_memcpy( rec->payer, addrs[ 0 ].b, 32UL );
+  rec->slot = ctx->slot;
+
+  fd_stem_publish( stem, ctx->txnfail->idx, ctx->txnfail_seq++,
+                   ctx->txnfail->chunk, sizeof(fd_txnfail_t),
+                   0UL, 0UL, (ulong)fd_frag_meta_ts_comp( fd_tickcount() ) );
+  ctx->txnfail->chunk = fd_dcache_compact_next( ctx->txnfail->chunk, sizeof(fd_txnfail_t),
+                                                 ctx->txnfail->chunk0, ctx->txnfail->wmark );
+}
+
 static void
 publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
                            fd_stem_context_t * stem,
@@ -291,6 +352,7 @@ publish_txn_finalized_msg( fd_execrp_tile_t *  ctx,
                                                        ctx->arb_notify->chunk0, ctx->arb_notify->wmark );
     }
   }
+  maybe_publish_txn_fail( ctx, stem );
 
   fd_stem_publish( stem, ctx->execrp_replay_out->idx, (FD_EXECRP_TT_TXN_EXEC<<32)|ctx->tile_idx, ctx->execrp_replay_out->chunk, sizeof(*msg), 0UL, ctx->dispatch_time_comp, fd_frag_meta_ts_comp( fd_tickcount() ) );
 
@@ -576,6 +638,12 @@ unprivileged_init( fd_topo_t const *      topo,
   /* 把过滤器交给执行器：命中判定在 fd_execute_instr 里做（见
      fd_executor_arb_hit），本 tile 只在交易结束时折算计数器并发布记录。 */
   ctx->runtime->arbfilter = ctx->arbfilter;
+  ulong shdecfilter_obj_id = fd_pod_query_ulong( topo->props, "shdecfilter", ULONG_MAX );
+  if( FD_UNLIKELY( shdecfilter_obj_id==ULONG_MAX ) ) FD_LOG_ERR(( "shdecfilter object not found in topology" ));
+  ctx->shdecfilter = fd_shdecfilter_join( fd_topo_obj_laddr( topo, shdecfilter_obj_id ) );
+  if( FD_UNLIKELY( !ctx->shdecfilter ) ) FD_LOG_ERR(( "failed to join shdecfilter" ));
+  FD_LOG_INFO(( "shdecfilter loaded: %lu programs, %lu rules, %lu required",
+                ctx->shdecfilter->prog_cnt, ctx->shdecfilter->pfx_cnt, ctx->shdecfilter->req_cnt ));
 
   /* First find and setup the in-link from replay to exec. */
   ctx->replay_in->idx = fd_topo_find_tile_in_link( topo, tile, "replay_execrp", ctx->tile_idx );
@@ -604,6 +672,16 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->arb_notify->wmark  = fd_dcache_compact_wmark( ctx->arb_notify->mem, arb_notify_link->dcache, arb_notify_link->mtu );
   ctx->arb_notify->chunk  = ctx->arb_notify->chunk0;
   ctx->arb_notify_seq     = 0UL;
+
+  /* 失败交易通知环：每个 execrp tile 一条出链路，拓扑保证它一定存在。 */
+  ctx->txnfail->idx = fd_topo_find_tile_out_link( topo, tile, FD_TXNFALL_LINK, ctx->tile_idx );
+  FD_TEST( ctx->txnfail->idx!=ULONG_MAX );
+  fd_topo_link_t const * txnfail_link = &topo->links[ tile->out_link_id[ ctx->txnfail->idx ] ];
+  ctx->txnfail->mem    = topo->workspaces[ topo->objs[ txnfail_link->dcache_obj_id ].wksp_id ].wksp;
+  ctx->txnfail->chunk0 = fd_dcache_compact_chunk0( ctx->txnfail->mem, txnfail_link->dcache );
+  ctx->txnfail->wmark  = fd_dcache_compact_wmark( ctx->txnfail->mem, txnfail_link->dcache, txnfail_link->mtu );
+  ctx->txnfail->chunk  = ctx->txnfail->chunk0;
+  ctx->txnfail_seq     = 0UL;
 
   ctx->capture_ctx = NULL;
   if( FD_UNLIKELY( strlen( tile->execrp.solcap_capture ) ) ) {

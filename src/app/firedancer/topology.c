@@ -34,6 +34,7 @@
 #include "../../tango/dcache/fd_dcache.h"
 #include "../../disco/diag/fd_diag_tile.h"
 #include "../../util/pod/fd_pod_format.h"
+#include "../../discof/arb/fd_txnfail.h"
 #include "../../discof/restore/utils/fd_ssctrl.h"
 #include "../../discof/restore/utils/fd_ssmsg.h"
 #include "../../flamenco/accdb/fd_accdb_cache.h"
@@ -639,6 +640,17 @@ fd_topo_initialize( config_t * config ) {
   }
   FD_TEST( fd_pod_insertf_ulong( topo->props, execrp_tile_cnt, "arb_notify_rp.cnt" ) );
   FD_TEST( fd_pod_insertf_ulong( topo->props, sizeof(fd_arbnotify_t), "arb_notify_rp.rec_sz" ) );
+  /* txnfail 是失败交易通知环：execrp 在交易失败且顶层指令命中 shdecfilter、
+     账户表含 required program 时发布 {payer, slot}。与 arb_notify 一样无消费者、
+     无流控，mcache/dcache 放在 `arbfilter` 工作区，外部 failfeed 映射读取。 */
+  FOR(execrp_tile_cnt) {
+    fd_topo_link_t * link = fd_topob_link( topo, FD_TXNFALL_LINK, "arbfilter", FD_TXNFALL_DEPTH, sizeof(fd_txnfail_t), 1UL );
+    link->permit_no_consumers = 1;
+    FD_TEST( fd_pod_insertf_ulong( topo->props, link->mcache_obj_id, "txnfail.%lu.mcache", i ) );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, link->dcache_obj_id, "txnfail.%lu.dcache", i ) );
+  }
+  FD_TEST( fd_pod_insertf_ulong( topo->props, execrp_tile_cnt, "txnfail.cnt" ) );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, sizeof(fd_txnfail_t), "txnfail.rec_sz" ) );
   /* txnref 是交易字节引用环：replay 每解析出一笔交易就发布一条 32 B 记录，
      字节不进环，读者按记录里的下标去 sched 的 txn_pool 里取。无消费者、
      无流控，读者落后只丢记录。 */
@@ -870,6 +882,7 @@ fd_topo_initialize( config_t * config ) {
   FOR(execrp_tile_cnt) fd_topob_tile_in (   topo, "execrp",  i,            "metric_in", "replay_execrp", i,            FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED );
   FOR(execrp_tile_cnt) fd_topob_tile_out(   topo, "execrp",  i,                         "execrp_replay", i                                                  );
   FOR(execrp_tile_cnt) fd_topob_tile_out(   topo, "execrp",  i,                         FD_ARBNOTIFY_LINK_RP, i                                             );
+  FOR(execrp_tile_cnt) fd_topob_tile_out(   topo, "execrp",  i,                         FD_TXNFALL_LINK, i                                                  );
 
   if( leader_enabled ) {
     FOR(quic_tile_cnt)   fd_topob_tile_out( topo, "quic",    i,                         "quic_verify",   i                                                  );
@@ -1124,6 +1137,14 @@ fd_topo_initialize( config_t * config ) {
     FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], arbf_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
     FOR(execle_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execle", i ) ], arbf_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
     FD_TEST( fd_pod_insertf_ulong( topo->props, arbf_obj->id, "arbfilter" ) );
+
+  {
+    /* shdecfilter 与 arbfilter 同放在 `arbfilter` 工作区，外部 failfeed 映射一次
+       工作区就能同时拿到过滤表与 txnfail 环。execrp 只读过滤表，写方是外部 bot。 */
+    fd_topo_obj_t * shdec_obj = fd_topob_obj( topo, "shdecfilter", "arbfilter" );
+    FOR(execrp_tile_cnt) fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "execrp", i ) ], shdec_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
+    FD_TEST( fd_pod_insertf_ulong( topo->props, shdec_obj->id, "shdecfilter" ) );
+  }
   }
   setup_topo_execrp_result( topo, "execrp_replay", execrp_tile_cnt );
   setup_topo_replay_layout( topo, "replay" );

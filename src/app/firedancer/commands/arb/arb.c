@@ -6,6 +6,8 @@
 #include "../../../../tango/fseq/fd_fseq.h"
 #include "../../../../discof/arb/fd_arbfilter.h"
 #include "../../../../discof/arb/fd_arbnotify.h"
+#include "../../../../discof/arb/fd_shdecfilter.h"
+#include "../../../../discof/arb/fd_txnfail.h"
 #include "../../../../tango/mcache/fd_mcache.h"
 #include "../../../../tango/dcache/fd_dcache.h"
 #include "../../../../flamenco/accdb/fd_accdb.h"
@@ -468,6 +470,8 @@ arb_layout( config_t * config ) {
 
   arb_layout_obj( config, topo, "filter", "arbfilter" );
   printf( "filter   size=%lu\n", (ulong)sizeof(fd_arbfilter_shmem_t) );
+  arb_layout_obj( config, topo, "shdecfilter", "shdecfilter" );
+  printf( "shdecfilter size=%lu\n", (ulong)sizeof(fd_shdecfilter_shmem_t) );
 
   char const * link_names[ 2 ] = { FD_ARBNOTIFY_LINK_LE, FD_ARBNOTIFY_LINK_RP };
   for( ulong i=0UL; i<2UL; i++ ) {
@@ -525,6 +529,35 @@ arb_layout( config_t * config ) {
       fd_topo_wksp_t const * mcache_wksp = &topo->workspaces[ mcache_obj->wksp_id ];
       fd_topo_wksp_t const * dcache_wksp = &topo->workspaces[ dcache_obj->wksp_id ];
       printf( "txnref   name=txnref kind_id=%lu rec_sz=%lu mcache_file=%s mcache_offset=%lu "
+              "dcache_file=%s dcache_offset=%lu\n",
+              kind_id, rec_sz,
+              arb_wksp_file( config, mcache_wksp->page_sz, topo->app_name, mcache_wksp->name ),
+              mcache_obj->offset,
+              arb_wksp_file( config, dcache_wksp->page_sz, topo->app_name, dcache_wksp->name ),
+              dcache_obj->offset );
+    }
+  }
+
+  /* txnfail 环用独立 tag：记录只有 payer + slot，与通知环分开解析。 */
+  {
+    char key[ 64 ];
+    FD_TEST( fd_cstr_printf_check( key, sizeof(key), NULL, "txnfail.cnt" ) );
+    ulong cnt    = fd_pod_query_ulong( topo->props, key, 1UL );
+    FD_TEST( fd_cstr_printf_check( key, sizeof(key), NULL, "txnfail.rec_sz" ) );
+    ulong rec_sz = fd_pod_query_ulong( topo->props, key, ULONG_MAX );
+    if( FD_UNLIKELY( rec_sz==ULONG_MAX ) ) FD_LOG_ERR(( "props `txnfail.rec_sz` not found, the running validator was built without the txnfail ring" ));
+    for( ulong kind_id=0UL; kind_id<cnt; kind_id++ ) {
+      char mcache_key[ 64 ];
+      char dcache_key[ 64 ];
+      FD_TEST( fd_cstr_printf_check( mcache_key, sizeof(mcache_key), NULL, "txnfail.%lu.mcache", kind_id ) );
+      FD_TEST( fd_cstr_printf_check( dcache_key, sizeof(dcache_key), NULL, "txnfail.%lu.dcache", kind_id ) );
+      ulong mcache_obj_id = arb_obj_id( topo, mcache_key );
+      ulong dcache_obj_id = arb_obj_id( topo, dcache_key );
+      fd_topo_obj_t const * mcache_obj = &topo->objs[ mcache_obj_id ];
+      fd_topo_obj_t const * dcache_obj = &topo->objs[ dcache_obj_id ];
+      fd_topo_wksp_t const * mcache_wksp = &topo->workspaces[ mcache_obj->wksp_id ];
+      fd_topo_wksp_t const * dcache_wksp = &topo->workspaces[ dcache_obj->wksp_id ];
+      printf( "txnfail  name=txnfail kind_id=%lu rec_sz=%lu mcache_file=%s mcache_offset=%lu "
               "dcache_file=%s dcache_offset=%lu\n",
               kind_id, rec_sz,
               arb_wksp_file( config, mcache_wksp->page_sz, topo->app_name, mcache_wksp->name ),

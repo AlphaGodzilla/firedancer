@@ -33,6 +33,7 @@ extern fd_topo_obj_callbacks_t fd_obj_cb_adminctl;
 extern fd_topo_obj_callbacks_t fd_obj_cb_sleep;
 extern fd_topo_obj_callbacks_t fd_obj_cb_arbfilter;
 extern fd_topo_obj_callbacks_t fd_obj_cb_replay_layout;
+extern fd_topo_obj_callbacks_t fd_obj_cb_shdecfilter;
 
 fd_topo_obj_callbacks_t * CALLBACKS[] = {
   &fd_obj_cb_mcache,
@@ -60,6 +61,7 @@ fd_topo_obj_callbacks_t * CALLBACKS[] = {
   &fd_obj_cb_adminctl,
   &fd_obj_cb_sleep,
   &fd_obj_cb_arbfilter,
+  &fd_obj_cb_shdecfilter,
   &fd_obj_cb_replay_layout,
   NULL,
 };

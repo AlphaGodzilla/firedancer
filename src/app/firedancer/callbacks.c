@@ -11,6 +11,7 @@
 
 #include "../../discof/admin/fd_adminctl.h"
 #include "../../discof/arb/fd_arbfilter.h"
+#include "../../discof/arb/fd_shdecfilter.h"
 
 #define VAL(name) (__extension__({                                                             \
   ulong __x = fd_pod_queryf_ulong( topo->props, ULONG_MAX, "obj.%lu.%s", obj->id, name );      \
@@ -232,6 +233,34 @@ fd_topo_obj_callbacks_t fd_obj_cb_arbfilter = {
   .footprint = arbfilter_footprint,
   .align     = arbfilter_align,
   .new       = arbfilter_new,
+};
+
+/* shdecfilter 是失败交易筛选用的只读过滤表：程序 -> 指令前缀 + required program
+   列表，没有计数器。它同样只被 firedancer/firedancer-dev 链接。 */
+
+static ulong
+shdecfilter_footprint( fd_topo_t const *     topo FD_FN_UNUSED,
+                       fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_shdecfilter_footprint();
+}
+
+static ulong
+shdecfilter_align( fd_topo_t const *     topo FD_FN_UNUSED,
+                   fd_topo_obj_t const * obj  FD_FN_UNUSED ) {
+  return fd_shdecfilter_align();
+}
+
+static void
+shdecfilter_new( fd_topo_t const *     topo,
+                 fd_topo_obj_t const * obj ) {
+  FD_TEST( fd_shdecfilter_new( fd_topo_obj_laddr( topo, obj->id ) ) );
+}
+
+fd_topo_obj_callbacks_t fd_obj_cb_shdecfilter = {
+  .name      = "shdecfilter",
+  .footprint = shdecfilter_footprint,
+  .align     = shdecfilter_align,
+  .new       = shdecfilter_new,
 };
 
 static ulong

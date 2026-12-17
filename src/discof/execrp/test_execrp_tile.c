@@ -143,6 +143,19 @@ test_env_create( void ) {
   test_topo_link_init( env, topo, arb_notify_rp );
   fd_topob_tile_out( topo, "execrp", 0UL, FD_ARBNOTIFY_LINK_RP, 0UL );
 
+  /* shdecfilter 与 txnfail 环同样是 execrp 的必需件：空过滤器下任何失败交易
+     都不会被发布。 */
+  void * shdecfilter_mem = fd_wksp_alloc_laddr( env->mini->wksp, fd_shdecfilter_align(), fd_shdecfilter_footprint(), TOPO_TAG );
+  FD_TEST( shdecfilter_mem );
+  FD_TEST( fd_shdecfilter_new( shdecfilter_mem ) );
+  fd_topo_obj_t * shdecfilter_obj = test_topo_obj_laddr( topo, "shdecfilter", "execrp", shdecfilter_mem );
+  FD_TEST( fd_pod_insertf_ulong( topo->props, shdecfilter_obj->id, "shdecfilter" ) );
+
+  fd_topo_link_t * txnfail = fd_topob_link( topo, FD_TXNFALL_LINK, "execrp", 4UL, sizeof(fd_txnfail_t), 1UL );
+  txnfail->permit_no_consumers = 1;
+  test_topo_link_init( env, topo, txnfail );
+  fd_topob_tile_out( topo, "execrp", 0UL, FD_TXNFALL_LINK, 0UL );
+
   topo_tile->execrp.accdb_obj_id     = accdb_obj->id;
   topo_tile->execrp.progcache_obj_id = progcache_obj->id;
   topo_tile->execrp.txncache_obj_id  = txncache_obj->id;
@@ -492,6 +505,11 @@ test_stem( fd_execrp_tile_t * ctx,
   mcaches[ ctx->arb_notify->idx ] = arb_notify->mcache;
   depths [ ctx->arb_notify->idx ] = arb_notify->depth;
   seqs   [ ctx->arb_notify->idx ] = fd_mcache_seq_query( fd_mcache_seq_laddr_const( arb_notify->mcache ) );
+
+  fd_topo_link_t const * txnfail_link = test_topo_link( FD_TXNFALL_LINK );
+  mcaches[ ctx->txnfail->idx ] = txnfail_link->mcache;
+  depths [ ctx->txnfail->idx ] = txnfail_link->depth;
+  seqs   [ ctx->txnfail->idx ] = fd_mcache_seq_query( fd_mcache_seq_laddr_const( txnfail_link->mcache ) );
   min_cr_avail = ULONG_MAX;
 
   *stem = (fd_stem_context_t) {
@@ -1438,6 +1456,95 @@ FD_UNIT_TEST( execrp_arb_hits ) {
   FD_TEST( filter->stat_trunc  ==1UL );
   FD_TEST( filter->stat_hit_oor==1UL );
   FD_TEST( filter->stat_txnfail==1UL );
+
+  test_env_destroy( env );
+}
+
+/* ---------------------------------------------------------------- */
+/* shdecfilter：失败交易通知（payer + slot）                         */
+/* ---------------------------------------------------------------- */
+
+static void
+test_shdec_install( test_env_t *   env,
+                    uchar const *  pfx,
+                    ulong          pfx_len,
+                    int            required ) {
+  fd_shdecfilter_prog_ent_t ent[ 1UL ];
+  fd_memset( ent, 0, sizeof(ent) );
+  fd_memcpy( ent[ 0 ].key, fd_solana_system_program_id.uc, 32UL );
+  ent[ 0 ].pfx_cnt      = 1U;
+  ent[ 0 ].pfx_len[ 0 ] = (uchar)pfx_len;
+  fd_memcpy( ent[ 0 ].pfx_data[ 0 ], pfx, pfx_len );
+  uchar req[ 32UL ];
+  fd_memcpy( req, fd_solana_system_program_id.uc, 32UL );
+  FD_TEST( !fd_shdecfilter_set( env->execrp->shdecfilter, 1UL, ent,
+                                required ? 1UL : 0UL, required ? req : NULL ) );
+}
+
+static fd_txnfail_t const *
+test_txnfail_record( test_env_t * env ) {
+  fd_topo_link_t const * link = test_topo_link( FD_TXNFALL_LINK );
+  fd_frag_meta_t const * meta = link->mcache;
+  FD_TEST( meta->sz==sizeof(fd_txnfail_t) );
+  FD_TEST( meta->chunk>=env->execrp->txnfail->chunk0 );
+  FD_TEST( meta->chunk<=env->execrp->txnfail->wmark );
+  return fd_chunk_to_laddr_const( env->execrp->txnfail->mem, meta->chunk );
+}
+
+FD_UNIT_TEST( execrp_txn_fail_feed ) {
+  test_env_t * env  = test_env_create();
+  fd_bank_t *  bank = fd_svm_mini_bank( env->mini, env->bank_idx );
+
+  fd_pubkey_t fee_payer = { .ul = { 0x7171UL } };
+  fd_pubkey_t to[ 1UL ] = { { .ul = { 0x7272UL } } };
+  fd_blockhash_info_t * blockhash_info = (fd_blockhash_info_t *)fd_blockhashes_peek_last( &bank->f.block_hash_queue );
+  FD_TEST( blockhash_info );
+  blockhash_info->lamports_per_signature = 5000UL;
+  test_fund_account( env, &fee_payer, 1000000000UL );
+  test_fund_account( env, &to[ 0 ], 1UL );
+
+  uchar const pfx[ 8UL ] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+  uchar       transfer_pfx[ 4UL ];
+  FD_STORE( uint, transfer_pfx, (uint)FD_SYSTEM_PROGRAM_INSTR_TRANSFER );
+  test_shdec_install( env, transfer_pfx, 4UL, 1 );
+
+  fd_txn_p_t txn[1];
+  ulong      lamports[ 1UL ];
+
+  /* 成功交易：即使顶层指令命中规则、账户表也有 required program，也不发布。 */
+  lamports[ 0 ] = 1000000UL;
+  test_build_transfers( txn, bank, fee_payer, to, lamports, 1UL );
+  test_execrp_run( env, txn, 50UL );
+  FD_TEST( env->execrp->txn_out.err.txn_err==FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( env->execrp->txnfail_seq==0UL );
+
+  /* 失败且命中规则 + required：发布一条 payer + slot。 */
+  lamports[ 0 ] = 1000000000000UL;
+  test_build_transfers( txn, bank, fee_payer, to, lamports, 1UL );
+  test_execrp_run( env, txn, 51UL );
+  FD_TEST( env->execrp->txn_out.err.txn_err!=FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( env->execrp->txnfail_seq==1UL );
+  {
+    fd_txnfail_t const * rec = test_txnfail_record( env );
+    FD_TEST( fd_memeq( rec->payer, fee_payer.uc, 32UL ) );
+    FD_TEST( rec->slot==bank->f.slot );
+  }
+
+  /* 前缀不匹配：即使失败也不发布。 */
+  test_shdec_install( env, pfx, 4UL, 1 );
+  lamports[ 0 ] = 1000000000001UL;
+  test_build_transfers( txn, bank, fee_payer, to, lamports, 1UL );
+  test_execrp_run( env, txn, 52UL );
+  FD_TEST( env->execrp->txn_out.err.txn_err!=FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( env->execrp->txnfail_seq==1UL );
+
+  /* 顶层命中但没有 required program：不发布。 */
+  test_shdec_install( env, transfer_pfx, 4UL, 0 );
+  lamports[ 0 ] = 1000000000002UL;
+  test_build_transfers( txn, bank, fee_payer, to, lamports, 1UL );
+  test_execrp_run( env, txn, 53UL );
+  FD_TEST( env->execrp->txn_out.err.txn_err!=FD_RUNTIME_EXECUTE_SUCCESS );
+  FD_TEST( env->execrp->txnfail_seq==1UL );
 
   test_env_destroy( env );
 }
